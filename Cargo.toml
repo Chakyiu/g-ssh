@@ -56,8 +56,8 @@ base64 = "0.23"
 async-channel = "2"
 futures = "0.3"
 gif = "0.14"
-# The remote desktop is painted from raw pixels. The buffer type is all this needs.
-image = { version = "0.25", default-features = false }
+# The remote desktop is painted from raw pixels; agent paste transcodes BMP/TIFF to PNG.
+image = { version = "0.25", default-features = false, features = ["bmp", "png", "tiff"] }
 smallvec = "1"
 
 secrecy = "0.10"
