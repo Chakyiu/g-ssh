@@ -1816,6 +1816,8 @@ fn read_image_file(path: &Path) -> Result<Option<ChatImage>, &'static str> {
         Some("jpg" | "jpeg") => ImageFormat::Jpeg,
         Some("gif") => ImageFormat::Gif,
         Some("webp") => ImageFormat::Webp,
+        Some("bmp") => ImageFormat::Bmp,
+        Some("tif" | "tiff") => ImageFormat::Tiff,
         _ => return Ok(None),
     };
     let bytes = std::fs::read(path).map_err(|_| "That image could not be read.")?;
@@ -1943,6 +1945,16 @@ fn fit_preview(extent: Option<(u32, u32)>, max_width: f32, max_height: f32) -> (
     (width * scale, height * scale)
 }
 
+fn transcode_image(bytes: &[u8], format: image::ImageFormat) -> Result<Vec<u8>, &'static str> {
+    let decoded = image::load_from_memory_with_format(bytes, format)
+        .map_err(|_| "That image could not be converted.")?;
+    let mut png = Vec::new();
+    decoded
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .map_err(|_| "That image could not be converted.")?;
+    Ok(png)
+}
+
 fn accept_image(format: ImageFormat, bytes: &[u8]) -> Result<ChatImage, &'static str> {
     if bytes.is_empty() {
         return Err("That image is empty.");
@@ -1950,15 +1962,26 @@ fn accept_image(format: ImageFormat, bytes: &[u8]) -> Result<ChatImage, &'static
     if bytes.len() > MAX_IMAGE_BYTES {
         return Err("That image is too large to attach.");
     }
-    let mime = match format {
+    let (mime, bytes) = match format {
         ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::Webp => {
-            format.mime_type()
+            (format.mime_type(), bytes.to_vec())
         }
+        ImageFormat::Bmp => (
+            "image/png",
+            transcode_image(bytes, image::ImageFormat::Bmp)?,
+        ),
+        ImageFormat::Tiff => (
+            "image/png",
+            transcode_image(bytes, image::ImageFormat::Tiff)?,
+        ),
         _ => return Err("That image format cannot be sent."),
     };
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err("That image is too large to attach.");
+    }
     Ok(ChatImage {
         mime: mime.to_string(),
-        bytes: Arc::new(bytes.to_vec()),
+        bytes: Arc::new(bytes),
     })
 }
 
@@ -5816,6 +5839,51 @@ mod tests {
             data: "not base64!!!".into(),
         })
         .is_none());
+    }
+
+    #[test]
+    fn bmp_and_tiff_clipboard_images_are_transcoded_to_png() {
+        let mut bmp = Vec::new();
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&58u32.to_le_bytes());
+        bmp.extend_from_slice(&[0; 4]);
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&1i32.to_le_bytes());
+        bmp.extend_from_slice(&1i32.to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&24u16.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&4u32.to_le_bytes());
+        bmp.extend_from_slice(&0i32.to_le_bytes());
+        bmp.extend_from_slice(&0i32.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&[0, 0, 255, 0]);
+
+        let pasted = accept_image(ImageFormat::Bmp, &bmp).expect("BMP should transcode");
+        assert_eq!(pasted.mime, "image/png");
+        assert_eq!(image_pixel_size(&pasted.mime, &pasted.bytes), Some((1, 1)));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("red.bmp");
+        std::fs::write(&path, &bmp).unwrap();
+        let copied = read_image_file(&path)
+            .unwrap()
+            .expect("BMP file should attach");
+        assert_eq!(copied.mime, "image/png");
+
+        use image::ImageEncoder as _;
+        let mut tiff = Vec::new();
+        image::codecs::tiff::TiffEncoder::new(std::io::Cursor::new(&mut tiff))
+            .write_image(&[255, 0, 0], 1, 1, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let pasted_tiff = accept_image(ImageFormat::Tiff, &tiff).expect("TIFF should transcode");
+        assert_eq!(pasted_tiff.mime, "image/png");
+        assert_eq!(
+            image_pixel_size(&pasted_tiff.mime, &pasted_tiff.bytes),
+            Some((1, 1))
+        );
     }
 
     #[test]
