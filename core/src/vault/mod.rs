@@ -786,6 +786,71 @@ impl VaultManager {
         Ok(true)
     }
 
+    /// Move one host into a folder and write the sidebar ranks that put it in
+    /// place, as one save. `None` is the ungrouped list. A failed save rolls
+    /// the in-memory records back so the sidebar never shows a move that was
+    /// not persisted. `Ok(false)` when nothing changed.
+    pub fn move_host_to_group(
+        &mut self,
+        id: Uuid,
+        group: Option<Uuid>,
+        orders: &[(Uuid, i64)],
+    ) -> Result<bool, VaultError> {
+        let id = self.current_id(id);
+        if let Some(group_id) = group {
+            if !self.payload.groups.iter().any(|group| group.id == group_id) {
+                return Err(VaultError::GroupNotFound(group_id));
+            }
+        }
+
+        let original_entries = self.payload.entries.clone();
+        let original_groups = self.payload.groups.clone();
+        let now = unix_now() as i64;
+        let mut changed = false;
+        {
+            let entry = self
+                .payload
+                .entries
+                .iter_mut()
+                .find(|entry| entry.id == id)
+                .ok_or(VaultError::EntryNotFound(id))?;
+            if entry.group != group {
+                entry.group = group;
+                entry.updated_at = now;
+                changed = true;
+            }
+        }
+        for (order_id, rank) in orders {
+            let order_id = self.current_id(*order_id);
+            let Some(entry) = self
+                .payload
+                .entries
+                .iter_mut()
+                .find(|entry| entry.id == order_id)
+            else {
+                continue;
+            };
+            if entry.sort_order == *rank {
+                continue;
+            }
+            entry.sort_order = *rank;
+            entry.updated_at = now;
+            changed = true;
+        }
+        if !changed {
+            return Ok(false);
+        }
+
+        self.prune_unused_groups_and_tags();
+        let saved = self.save();
+        if saved.is_err() {
+            self.payload.entries = original_entries;
+            self.payload.groups = original_groups;
+        }
+        saved?;
+        Ok(true)
+    }
+
     /// Also drops jump-host links to it, so the hosts behind it connect directly instead of
     /// failing. The remove dialog names them first, see `AppView::show_remove_dialog`.
     pub fn delete_entry(&mut self, id: Uuid) -> Result<(), VaultError> {
@@ -3362,6 +3427,44 @@ mod tests {
         let untouched = vm.get_entry(third_id).unwrap();
         assert_eq!(untouched.sort_order, 0);
         assert_eq!(untouched.updated_at, third_updated);
+    }
+
+    #[test]
+    fn moving_a_host_to_another_group_saves_membership_and_order() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("vault.json");
+        let (mut vm, _) = VaultManager::create_with_params(&path, &pw("pw"), fast_kdf()).unwrap();
+        let work = vm.find_or_create_group("Work", None).unwrap();
+        let personal = vm.find_or_create_group("Personal", None).unwrap();
+        let mut moved = test_entry();
+        moved.label = "alpha".into();
+        moved.group = Some(work);
+        let mut stays = test_entry();
+        stays.label = "beta".into();
+        stays.group = Some(work);
+        let moved_id = moved.id;
+        vm.add_entry(moved).unwrap();
+        vm.add_entry(stays).unwrap();
+
+        assert!(vm
+            .move_host_to_group(moved_id, Some(personal), &[(moved_id, 1024)])
+            .unwrap());
+        assert!(!vm
+            .move_host_to_group(moved_id, Some(personal), &[(moved_id, 1024)])
+            .unwrap());
+
+        vm.lock();
+        let vm = VaultManager::unlock_with_password(&path, &pw("pw")).unwrap();
+        let moved = vm.get_entry(moved_id).unwrap();
+        assert_eq!(moved.group, Some(personal));
+        assert_eq!(moved.sort_order, 1024);
+        let summary = vm
+            .list_entries()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.id == moved_id)
+            .unwrap();
+        assert_eq!(summary.group_name.as_deref(), Some("Personal"));
     }
 
     #[test]

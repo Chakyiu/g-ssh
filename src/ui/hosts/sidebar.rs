@@ -6,8 +6,9 @@ use std::time::Duration;
 use crate::ui::scale::px;
 use gpui::prelude::*;
 use gpui::{
-    div, Anchor, AnyElement, App, Axis, Bounds, Context, DragMoveEvent, Entity, EventEmitter,
-    MouseButton, MouseDownEvent, Pixels, Point, SharedString, Window,
+    div, Anchor, AnyElement, App, Axis, Bounds, Context, CursorStyle, DragMoveEvent, Entity,
+    EventEmitter, MouseButton, MouseDownEvent, Pixels, Point, ScrollHandle, SharedString,
+    Subscription, Task, Window,
 };
 
 use gpui_component::{
@@ -41,6 +42,8 @@ const SIDEBAR_GROUP: &str = "sidebar-host-row";
 const RECENT_LIMIT: usize = 6;
 /// Long enough that moving across the list does not open a card.
 const HOST_DETAIL_DELAY: Duration = Duration::from_millis(500);
+/// Drag auto-scroll cadence while the pointer stays near the list edge.
+const HOST_DRAG_AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Live connection state of a host that has an open session. Hosts without an
 /// open session are absent from the list and rendered as [`HostStatus::Offline`].
@@ -62,13 +65,16 @@ struct HostDropSlot {
     after: bool,
 }
 
-/// The host being dragged, and the folder it may be reordered inside.
-/// Dropping it on a row in another folder does nothing: a drag does not
-/// move a host between folders.
+#[derive(Clone, Copy)]
+enum HostDropPosition {
+    Row { target: Uuid, after: bool },
+    End,
+}
+
+/// The host being dragged. Rows and folder headers resolve where it lands.
 #[derive(Clone)]
 struct DraggedHost {
     id: Uuid,
-    group_key: String,
 }
 
 pub enum SidebarEvent {
@@ -109,6 +115,17 @@ pub struct Sidebar {
     local_selected: bool,
     /// The row under the pointer, and whether the host would land after it.
     drop_slot: Option<HostDropSlot>,
+    /// The folder header under the pointer. A drop there appends to that folder.
+    drop_group: Option<String>,
+    /// Scroll state of the grouped host list, used for drag auto-scroll.
+    list_scroll: ScrollHandle,
+    /// Last pointer position and viewport seen during a host drag.
+    drag_pointer: Option<Point<Pixels>>,
+    drag_scroll_bounds: Option<Bounds<Pixels>>,
+    /// Keeps edge scrolling alive while the pointer is not moving.
+    drag_autoscroll_task: Option<Task<()>>,
+    /// Keeps the Escape hook alive for as long as this sidebar exists.
+    _drag_escape_subscription: Subscription,
 }
 
 impl EventEmitter<SidebarEvent> for Sidebar {}
@@ -120,6 +137,31 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe(&vault_state, |_, _, cx| cx.notify()).detach();
+        let sidebar = cx.entity().downgrade();
+        let drag_escape_subscription = cx.intercept_keystrokes(move |event, window, cx| {
+            if event.keystroke.key != "escape" || !cx.has_active_drag() {
+                return;
+            }
+            let host_drag = sidebar
+                .update(cx, |this, cx| {
+                    let host_drag = this.dragging_host.is_some();
+                    if host_drag {
+                        this.dragging_host = None;
+                        this.drop_slot = None;
+                        this.drop_group = None;
+                        this.drag_pointer = None;
+                        this.drag_scroll_bounds = None;
+                        this.drag_autoscroll_task = None;
+                        cx.notify();
+                    }
+                    host_drag
+                })
+                .unwrap_or(false);
+            if host_drag {
+                cx.stop_active_drag(window);
+                cx.stop_propagation();
+            }
+        });
         Self {
             vault_state,
             active_server_id: None,
@@ -129,6 +171,12 @@ impl Sidebar {
             collapsed_groups: HashSet::new(),
             dragging_host: None,
             drop_slot: None,
+            drop_group: None,
+            list_scroll: ScrollHandle::new(),
+            drag_pointer: None,
+            drag_scroll_bounds: None,
+            drag_autoscroll_task: None,
+            _drag_escape_subscription: drag_escape_subscription,
             local_selected: false,
         }
     }
@@ -175,9 +223,9 @@ impl Sidebar {
 
     /// One host row. `compact` rows (recent hosts) are dimmed. `show_close`
     /// adds a disconnect button, for open sessions only. `reorder_group` is
-    /// the folder the row can be dragged within. `None` for rows whose order
-    /// is the tab list or recency. `Some("")` is the folder of hosts that
-    /// have no folder of their own.
+    /// the folder the row starts in; the drag may end in another folder.
+    /// `None` for rows whose order is the tab list or recency. `Some("")` is
+    /// the folder of hosts that have no folder of their own.
     #[allow(clippy::too_many_arguments)]
     fn host_row(
         &self,
@@ -365,7 +413,9 @@ impl Sidebar {
             })
             .tooltip_show_delay(HOST_DETAIL_DELAY);
         match reorder_group {
-            Some(group_key) => self.with_host_reorder(row, entry_id, group_key, label, cx),
+            Some(group_key) => {
+                self.with_host_reorder(row, entry_id, group_key, label, status, entry.kind, cx)
+            }
             None => row,
         }
         .into_any_element()
@@ -494,6 +544,41 @@ fn path_contains(node: &GroupNode<'_>, path: &str) -> bool {
     node.path == path || node.children.iter().any(|child| path_contains(child, path))
 }
 
+/// Host rows in the same data order the grouped sidebar paints them, with
+/// the folder each row belongs to. The ungrouped folder key is empty.
+fn flattened_host_order(entries: &[ServerEntrySummary]) -> Vec<(Uuid, String)> {
+    fn push_nodes(nodes: &[GroupNode<'_>], out: &mut Vec<(Uuid, String)>) {
+        for node in nodes {
+            push_nodes(&node.children, out);
+            out.extend(node.hosts.iter().map(|entry| (entry.id, node.path.clone())));
+        }
+    }
+
+    let (roots, ungrouped) = group_tree(entries.iter());
+    let mut out = Vec::new();
+    push_nodes(&roots, &mut out);
+    out.extend(ungrouped.iter().map(|entry| (entry.id, String::new())));
+    out
+}
+
+/// The row a context-menu Move command targets. Moving up lands before the
+/// previous row; moving down lands after the next row, including across a
+/// folder boundary.
+fn move_target_in_sidebar_order(
+    order: &[(Uuid, String)],
+    dragged: Uuid,
+    down: bool,
+) -> Option<(Uuid, String, bool)> {
+    let index = order.iter().position(|(id, _)| *id == dragged)?;
+    let target_index = if down {
+        index.checked_add(1)?
+    } else {
+        index.checked_sub(1)?
+    };
+    let (target, group) = order.get(target_index)?;
+    Some((*target, group.clone(), down))
+}
+
 fn host_count(node: &GroupNode<'_>) -> usize {
     node.hosts.len() + node.children.iter().map(host_count).sum::<usize>()
 }
@@ -514,19 +599,32 @@ pub(crate) fn host_order_key(entry: &ServerEntrySummary) -> (u8, i64, String, Uu
 const ORDER_GAP: i64 = 1024;
 
 /// Move `dragged` to the `target` row. `after` lands it on the lower half.
+/// The dragged host may be absent, which is the cross-folder insert case.
 /// `None` when that is already where it sits.
 fn place_host(ids: &[Uuid], dragged: Uuid, target: Uuid, after: bool) -> Option<Vec<Uuid>> {
     if dragged == target {
         return None;
     }
-    let from = ids.iter().position(|id| *id == dragged)?;
     let mut next = ids.to_vec();
-    next.remove(from);
+    if let Some(from) = next.iter().position(|id| *id == dragged) {
+        next.remove(from);
+    }
     let mut index = next.iter().position(|id| *id == target)?;
     if after {
         index += 1;
     }
     next.insert(index, dragged);
+    (next != ids).then_some(next)
+}
+
+/// Move `dragged` to the end of a folder, or insert it there when it came
+/// from another folder. `None` when it is already last.
+fn place_host_at_end(ids: &[Uuid], dragged: Uuid) -> Option<Vec<Uuid>> {
+    let mut next = ids.to_vec();
+    if let Some(from) = next.iter().position(|id| *id == dragged) {
+        next.remove(from);
+    }
+    next.push(dragged);
     (next != ids).then_some(next)
 }
 
@@ -542,6 +640,20 @@ fn orders_after_move(
 ) -> Option<Vec<(Uuid, i64)>> {
     let ids: Vec<Uuid> = current.iter().map(|(id, _)| *id).collect();
     let next = place_host(&ids, dragged, target, after)?;
+    orders_for_arrangement(current, next, dragged)
+}
+
+fn orders_after_append(current: &[(Uuid, i64)], dragged: Uuid) -> Option<Vec<(Uuid, i64)>> {
+    let ids: Vec<Uuid> = current.iter().map(|(id, _)| *id).collect();
+    let next = place_host_at_end(&ids, dragged)?;
+    orders_for_arrangement(current, next, dragged)
+}
+
+fn orders_for_arrangement(
+    current: &[(Uuid, i64)],
+    next: Vec<Uuid>,
+    dragged: Uuid,
+) -> Option<Vec<(Uuid, i64)>> {
     let order_of = |id: Uuid| -> i64 {
         current
             .iter()
@@ -686,10 +798,18 @@ fn order_mark(at_top: bool) -> gpui::Div {
 
 struct HostDragGhost {
     label: SharedString,
+    status: HostStatus,
+    kind: ConnectionKind,
 }
 
 impl Render for HostDragGhost {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let dot_color = match self.status {
+            HostStatus::Connected => theme::status_online(),
+            HostStatus::Connecting => cx.theme().warning,
+            HostStatus::Disconnected => cx.theme().danger,
+            HostStatus::Offline => theme::status_off(),
+        };
         h_flex()
             .h(px(ROW_HEIGHT))
             .px(px(8.))
@@ -702,7 +822,20 @@ impl Render for HostDragGhost {
             .shadow_md()
             .text_size(px(13.))
             .text_color(cx.theme().foreground)
-            .child(div().max_w(px(180.)).truncate().child(self.label.clone()))
+            .child(div().size(px(6.)).flex_none().rounded_full().bg(dot_color))
+            .child(
+                div()
+                    .max_w(px(180.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .truncate()
+                    .child(self.label.clone()),
+            )
+            .child(crate::ui::hosts::icon::connection_mark(
+                self.kind,
+                13.,
+                theme::text_dim(),
+            ))
     }
 }
 
@@ -713,6 +846,8 @@ impl Sidebar {
         entry_id: Uuid,
         group_key: &str,
         label: SharedString,
+        status: HostStatus,
+        kind: ConnectionKind,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let show_before = self
@@ -725,36 +860,37 @@ impl Sidebar {
             .is_some_and(|slot| slot.id == entry_id && slot.after);
         let dragging = self.dragging_host == Some(entry_id);
         let sidebar = cx.entity().downgrade();
-        let move_group = group_key.to_string();
-        let drop_group = move_group.clone();
+        let drop_group = group_key.to_string();
 
-        row.when(dragging, |row| row.opacity(0.45))
+        row.when(dragging, |row| row.opacity(0.4))
             .when(show_before, |row| row.child(order_mark(true)))
             .when(show_after, |row| row.child(order_mark(false)))
-            .on_drag(
-                DraggedHost {
-                    id: entry_id,
-                    group_key: move_group.clone(),
-                },
-                move |_, _, _, cx| {
-                    sidebar
-                        .update(cx, |this, cx| {
-                            this.dragging_host = Some(entry_id);
-                            this.drop_slot = None;
-                            this.host_menu = None;
-                            cx.notify();
-                        })
-                        .ok();
-                    cx.new(|_| HostDragGhost {
-                        label: label.clone(),
+            .on_drag(DraggedHost { id: entry_id }, move |_, _, _, cx| {
+                sidebar
+                    .update(cx, |this, cx| {
+                        this.dragging_host = Some(entry_id);
+                        this.drop_slot = None;
+                        this.drop_group = None;
+                        this.drag_pointer = None;
+                        this.drag_scroll_bounds = None;
+                        this.host_menu = None;
+                        this.start_drag_autoscroll(cx);
+                        cx.notify();
                     })
-                },
-            )
-            .on_drag_move(
-                cx.listener(move |this, event: &DragMoveEvent<DraggedHost>, _, cx| {
-                    let same_group = event.drag(cx).group_key == move_group;
+                    .ok();
+                cx.new(|_| HostDragGhost {
+                    label: label.clone(),
+                    status,
+                    kind,
+                })
+            })
+            .on_drag_move(cx.listener(
+                move |this, event: &DragMoveEvent<DraggedHost>, window, cx| {
                     let inside = pointer_over(event.bounds, event.event.position);
-                    if !same_group || !inside {
+                    if inside {
+                        cx.set_active_drag_cursor_style(CursorStyle::ClosedHand, window);
+                    }
+                    if !inside {
                         if this
                             .drop_slot
                             .as_ref()
@@ -777,34 +913,40 @@ impl Sidebar {
                         id: entry_id,
                         after,
                     });
+                    this.drop_group = None;
                     cx.notify();
-                }),
-            )
+                },
+            ))
             .on_drop(cx.listener(move |this, dragged: &DraggedHost, _, cx| {
-                if dragged.group_key != drop_group {
-                    this.dragging_host = None;
-                    this.drop_slot = None;
-                    cx.notify();
-                    return;
-                }
                 let after = this
                     .drop_slot
                     .as_ref()
                     .is_some_and(|slot| slot.id == entry_id && slot.after);
-                this.reorder_host(dragged.id, entry_id, &drop_group, after, cx);
+                this.move_host(
+                    dragged.id,
+                    &drop_group,
+                    HostDropPosition::Row {
+                        target: entry_id,
+                        after,
+                    },
+                    cx,
+                );
             }))
     }
 
-    fn reorder_host(
+    fn move_host(
         &mut self,
         dragged: Uuid,
-        target: Uuid,
         group_key: &str,
-        after: bool,
+        position: HostDropPosition,
         cx: &mut Context<Self>,
     ) {
         self.dragging_host = None;
         self.drop_slot = None;
+        self.drop_group = None;
+        self.drag_pointer = None;
+        self.drag_scroll_bounds = None;
+        self.drag_autoscroll_task = None;
         let entries = self
             .vault_state
             .read(cx)
@@ -812,15 +954,34 @@ impl Sidebar {
             .and_then(|vm| vm.list_entries().ok())
             .unwrap_or_default();
         let current = group_orders(&entries, group_key);
-        let Some(updates) = orders_after_move(&current, dragged, target, after) else {
+        let updates = match position {
+            HostDropPosition::Row { target, after } => {
+                orders_after_move(&current, dragged, target, after)
+            }
+            HostDropPosition::End => orders_after_append(&current, dragged),
+        };
+        let Some(updates) = updates else {
             cx.notify();
             return;
+        };
+        let target_group = if group_key.is_empty() {
+            None
+        } else {
+            let Some(group) = self.group_id(group_key, cx) else {
+                tracing::error!(
+                    group = group_key,
+                    "failed to find host group for drag target"
+                );
+                cx.notify();
+                return;
+            };
+            Some(group)
         };
         let saved = self.vault_state.update(cx, |state, cx| {
             let Some(vault) = state.manager_mut() else {
                 return false;
             };
-            match vault.set_host_order(&updates) {
+            match vault.move_host_to_group(dragged, target_group, &updates) {
                 Ok(changed) => {
                     if changed {
                         cx.notify();
@@ -828,7 +989,7 @@ impl Sidebar {
                     changed
                 }
                 Err(error) => {
-                    tracing::error!(?error, "failed to save host order");
+                    tracing::error!(?error, "failed to save moved host");
                     false
                 }
             }
@@ -847,14 +1008,18 @@ fn folder_header(
     collapsed: &HashSet<String>,
     label: &str,
     key: &str,
+    drop_key: &str,
     depth: usize,
     count: usize,
+    drop_target: bool,
     cx: &mut Context<Sidebar>,
 ) -> AnyElement {
     let is_collapsed = collapsed.contains(key);
     let title = label.to_string();
     let path = key.to_string();
     let menu_path = path.clone();
+    let drop_move_key = drop_key.to_string();
+    let drop_end_key = drop_move_key.clone();
     let chevron = if is_collapsed {
         IconName::ChevronRight
     } else {
@@ -872,6 +1037,12 @@ fn folder_header(
         .rounded(px(6.))
         .cursor_pointer()
         .hover(|style| style.bg(theme::field()))
+        .when(drop_target, |style| {
+            style
+                .bg(theme::accent_soft())
+                .border_1()
+                .border_color(theme::accent())
+        })
         .child(
             Icon::new(chevron)
                 .size(px(12.))
@@ -911,6 +1082,27 @@ fn folder_header(
                 cx.notify();
             }),
         )
+        .on_drag_move(cx.listener(
+            move |this, event: &DragMoveEvent<DraggedHost>, window, cx| {
+                let inside = pointer_over(event.bounds, event.event.position);
+                if inside {
+                    cx.set_active_drag_cursor_style(CursorStyle::ClosedHand, window);
+                    if this.drop_group.as_deref() != Some(drop_move_key.as_str()) {
+                        this.drop_group = Some(drop_move_key.clone());
+                        this.drop_slot = None;
+                        cx.notify();
+                    }
+                    return;
+                }
+                if this.drop_group.as_deref() == Some(drop_move_key.as_str()) {
+                    this.drop_group = None;
+                    cx.notify();
+                }
+            },
+        ))
+        .on_drop(cx.listener(move |this, dragged: &DraggedHost, _, cx| {
+            this.move_host(dragged.id, &drop_end_key, HostDropPosition::End, cx);
+        }))
         .into_any_element()
 }
 
@@ -1034,8 +1226,10 @@ impl Sidebar {
                 &self.collapsed_groups,
                 &node.name,
                 &node.path,
+                &node.path,
                 depth,
                 host_count(node),
+                self.drop_group.as_deref() == Some(node.path.as_str()),
                 cx,
             ));
             if self.collapsed_groups.contains(&node.path) {
@@ -1174,6 +1368,71 @@ impl Sidebar {
             .when_some(hint, |el, keys| el.child(hints::corner_badge(keys)))
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(event())))
     }
+
+    /// Track the drag pointer over the scrollable list and take one edge-step
+    /// immediately. The timer below repeats the step while the pointer stays.
+    fn auto_scroll_list_during_drag(
+        &mut self,
+        event: &DragMoveEvent<DraggedHost>,
+        cx: &mut Context<Self>,
+    ) {
+        self.drag_pointer = Some(event.event.position);
+        self.drag_scroll_bounds = Some(event.bounds);
+        self.auto_scroll_step(cx);
+    }
+
+    fn start_drag_autoscroll(&mut self, cx: &mut Context<Self>) {
+        let task = cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(HOST_DRAG_AUTOSCROLL_INTERVAL)
+                .await;
+            let keep = this
+                .update(cx, |view, cx| view.drag_autoscroll_tick(cx))
+                .unwrap_or(false);
+            if !keep {
+                break;
+            }
+        });
+        self.drag_autoscroll_task = Some(task);
+    }
+
+    fn drag_autoscroll_tick(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.dragging_host.is_none() {
+            return false;
+        }
+        self.auto_scroll_step(cx);
+        true
+    }
+
+    /// While a host drag is within 24 px of the top or bottom edge, step the
+    /// grouped list in that direction. The scroll offset is negative downward.
+    fn auto_scroll_step(&mut self, cx: &mut Context<Self>) {
+        let Some(position) = self.drag_pointer else {
+            return;
+        };
+        let Some(bounds) = self.drag_scroll_bounds else {
+            return;
+        };
+        if position.x < bounds.left() || position.x > bounds.right() {
+            return;
+        }
+        let edge = px(24.);
+        let step = px(12.);
+        let current = self.list_scroll.offset();
+        let next_y = if position.y >= bounds.top() && position.y <= bounds.top() + edge {
+            (current.y + step).min(px(0.))
+        } else if position.y <= bounds.bottom() && position.y >= bounds.bottom() - edge {
+            (current.y - step).max(-self.list_scroll.max_offset().y)
+        } else {
+            current.y
+        };
+        if next_y != current.y {
+            let mut next = current;
+            next.y = next_y;
+            self.list_scroll.set_offset(next);
+            cx.notify();
+        }
+    }
 }
 
 impl Render for Sidebar {
@@ -1184,6 +1443,10 @@ impl Render for Sidebar {
         if self.dragging_host.is_some() && !cx.has_active_drag() {
             self.dragging_host = None;
             self.drop_slot = None;
+            self.drop_group = None;
+            self.drag_pointer = None;
+            self.drag_scroll_bounds = None;
+            self.drag_autoscroll_task = None;
         }
         let theme = cx.theme();
         let bg = theme.sidebar;
@@ -1230,8 +1493,10 @@ impl Render for Sidebar {
                     &self.collapsed_groups,
                     "Ungrouped",
                     "Ungrouped",
+                    "",
                     0,
                     ungrouped.len(),
+                    self.drop_group.as_deref() == Some(""),
                     cx,
                 ));
                 if !self.collapsed_groups.contains("Ungrouped") {
@@ -1303,6 +1568,13 @@ impl Render for Sidebar {
         v_flex()
             .size_full()
             .bg(bg)
+            // Capture listeners run outside-in. Rows and folder headers that
+            // are valid targets overwrite this after the sidebar root sets it.
+            .on_drag_move(
+                cx.listener(|_, _: &DragMoveEvent<DraggedHost>, window, cx| {
+                    cx.set_active_drag_cursor_style(CursorStyle::OperationNotAllowed, window);
+                }),
+            )
             .child(
                 v_flex()
                     .flex_none()
@@ -1316,6 +1588,12 @@ impl Render for Sidebar {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.list_scroll)
+                    .on_drag_move(
+                        cx.listener(|this, event: &DragMoveEvent<DraggedHost>, _, cx| {
+                            this.auto_scroll_list_during_drag(event, cx);
+                        }),
+                    )
                     .pb(px(4.))
                     .px(px(8.))
                     // One block, not a column of flex items: each row would
@@ -1380,6 +1658,24 @@ impl Sidebar {
             .and_then(|vm| vm.get_entry(id).ok())
             .map(|entry| entry.kind)
             .unwrap_or(ConnectionKind::Ssh)
+    }
+
+    fn host_move_target(&self, id: Uuid, down: bool, cx: &App) -> Option<(Uuid, String, bool)> {
+        let entries = self
+            .vault_state
+            .read(cx)
+            .manager()
+            .and_then(|vm| vm.list_entries().ok())
+            .unwrap_or_default();
+        if !entries.iter().any(|entry| {
+            entry
+                .group_name
+                .as_deref()
+                .is_some_and(|name| !name.is_empty())
+        }) {
+            return None;
+        }
+        move_target_in_sidebar_order(&flattened_host_order(&entries), id, down)
     }
 
     fn render_host_menu(&self, cx: &Context<Self>) -> Option<AnyElement> {
@@ -1455,6 +1751,36 @@ impl Sidebar {
                 )
                 .icon("icons/folder-open.svg"),
             );
+        }
+        if let Some((target, target_group, after)) = self.host_move_target(entry_id, false, cx) {
+            items.push(ContextMenuItem::new(
+                "host-menu-move-up",
+                "Move up",
+                cx.listener(move |this, _, _, cx| {
+                    this.host_menu = None;
+                    this.move_host(
+                        entry_id,
+                        &target_group,
+                        HostDropPosition::Row { target, after },
+                        cx,
+                    );
+                }),
+            ));
+        }
+        if let Some((target, target_group, after)) = self.host_move_target(entry_id, true, cx) {
+            items.push(ContextMenuItem::new(
+                "host-menu-move-down",
+                "Move down",
+                cx.listener(move |this, _, _, cx| {
+                    this.host_menu = None;
+                    this.move_host(
+                        entry_id,
+                        &target_group,
+                        HostDropPosition::Row { target, after },
+                        cx,
+                    );
+                }),
+            ));
         }
         items.push(
             ContextMenuItem::new(
@@ -1809,6 +2135,21 @@ mod tests {
         assert_eq!(host_count(work), 4);
 
         assert_eq!(host_names(&ungrouped), ["alpha", "gamma"]);
+
+        let visual: Vec<&str> = flattened_host_order(&entries)
+            .into_iter()
+            .map(|(id, _)| {
+                entries
+                    .iter()
+                    .find(|entry| entry.id == id)
+                    .map(host_display_name)
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            visual,
+            ["beta", "api", "web", "aaa", "zeta", "alpha", "gamma"]
+        );
     }
 
     #[test]
@@ -1867,6 +2208,71 @@ mod tests {
         // Past an unset host, one rank cannot say "after the unnamed tail".
         let full = orders_after_move(&with_unset, a, c, true).unwrap();
         assert_eq!(full, vec![(b, 1024), (c, 2048), (a, 3072)]);
+    }
+
+    #[test]
+    fn move_commands_target_the_adjacent_sidebar_row_across_folders() {
+        let (a, b, c) = (uid(1), uid(2), uid(3));
+        let order = vec![
+            (a, "one".to_string()),
+            (b, "two".to_string()),
+            (c, "two".to_string()),
+        ];
+        assert_eq!(
+            move_target_in_sidebar_order(&order, b, false).unwrap(),
+            (a, "one".to_string(), false)
+        );
+        assert_eq!(
+            move_target_in_sidebar_order(&order, b, true).unwrap(),
+            (c, "two".to_string(), true)
+        );
+        assert!(move_target_in_sidebar_order(&order, a, false).is_none());
+        assert!(move_target_in_sidebar_order(&order, c, true).is_none());
+    }
+
+    #[test]
+    fn a_cross_folder_drag_inserts_at_the_target_row() {
+        let (a, b, incoming) = (uid(1), uid(2), uid(9));
+        let ids = [a, b];
+        assert_eq!(
+            place_host(&ids, incoming, a, false).unwrap(),
+            vec![incoming, a, b]
+        );
+        assert_eq!(
+            place_host(&ids, incoming, a, true).unwrap(),
+            vec![a, incoming, b]
+        );
+
+        let placed = [(a, 1024), (b, 2048)];
+        assert_eq!(
+            orders_after_move(&placed, incoming, a, false).unwrap(),
+            vec![(incoming, 512)]
+        );
+        assert_eq!(
+            orders_after_move(&placed, incoming, a, true).unwrap(),
+            vec![(incoming, 1536)]
+        );
+    }
+
+    #[test]
+    fn a_header_drop_appends_to_the_target_folder() {
+        let (a, b, incoming) = (uid(1), uid(2), uid(9));
+        assert_eq!(
+            place_host_at_end(&[a, b], incoming).unwrap(),
+            vec![a, b, incoming]
+        );
+        assert!(place_host_at_end(&[a, b], b).is_none());
+        assert_eq!(place_host_at_end(&[a, b], a).unwrap(), vec![b, a]);
+
+        let placed = [(a, 1024), (b, 2048)];
+        assert_eq!(
+            orders_after_append(&placed, incoming).unwrap(),
+            vec![(incoming, 3072)]
+        );
+        assert_eq!(
+            orders_after_append(&[], incoming).unwrap(),
+            vec![(incoming, 1024)]
+        );
     }
 
     #[test]
