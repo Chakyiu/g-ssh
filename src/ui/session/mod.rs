@@ -1173,7 +1173,9 @@ async fn drive_rdp(
                     entry_id,
                     message: readable_rdp_error(&detail),
                     is_password_rejected: is_logon_failure(&detail),
-                    is_transient: !is_logon_failure(&detail) && !is_classic_rdp_security(&detail),
+                    is_transient: !is_logon_failure(&detail)
+                        && !is_classic_rdp_security(&detail)
+                        && !is_setup_disconnect(&detail),
                 }));
             }
             RdpEvent::RemoteClipboard(text) => {
@@ -1199,7 +1201,9 @@ async fn drive_rdp(
                         readable_rdp_error(&message)
                     },
                     is_password_rejected: false,
-                    is_transient: is_transient && !is_classic_rdp_security(&message),
+                    is_transient: is_transient
+                        && !is_classic_rdp_security(&message)
+                        && !is_setup_disconnect(&message),
                 }));
             }
         }
@@ -1279,9 +1283,21 @@ fn readable_rdp_error(detail: &str) -> String {
     if is_classic_rdp_security(detail) {
         return "This server chose classic RDP security. This client speaks TLS and Network Level Authentication. Set the server security layer to Negotiate or TLS. On xrdp, use security_layer=negotiate or security_layer=tls.".to_string();
     }
+    if is_setup_disconnect(detail) {
+        return "The RDP server closed the connection during setup. GNOME Remote Desktop requires the Graphics Pipeline (EGFX), which this client does not support.".to_string();
+    }
     let line = detail.lines().next().unwrap_or(detail).trim();
     let line = line.strip_prefix("ConnectorError").unwrap_or(line).trim();
     capitalize_first(line)
+}
+
+/// GRD and other FreeRDP servers drop the session with an MCS disconnect
+/// ultimatum when capability exchange fails, including a missing Graphics
+/// Pipeline advertisement. IronRDP reports that as a decode error.
+fn is_setup_disconnect(detail: &str) -> bool {
+    detail
+        .to_ascii_lowercase()
+        .contains("disconnect provider ultimatum")
 }
 
 /// The server picked PROTOCOL_RDP (no TLS). IronRDP does not implement that
@@ -3377,6 +3393,16 @@ mod tests {
         assert!(is_classic_rdp_security(detail));
         assert!(readable_rdp_error(detail).contains("classic RDP security"));
         assert!(!readable_rdp_error("ConnectorError: logon failed").contains("classic"));
+    }
+
+    #[test]
+    fn a_setup_disconnect_is_explained_instead_of_a_decode_dump() {
+        let detail = r#"Error { context: "decode error", kind: Decode(Error { context: "decode_send_data_indication", kind: Other { description: "received disconnect provider ultimatum" }, source: None }), source: None }"#;
+        let message = readable_rdp_error(detail);
+        assert!(message.contains("Graphics Pipeline"));
+        assert!(!message.contains("decode_send_data_indication"));
+        assert!(is_setup_disconnect(detail));
+        assert!(!readable_rdp_error("ConnectorError: logon failed").contains("Graphics Pipeline"));
     }
 
     #[test]

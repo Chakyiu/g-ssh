@@ -131,7 +131,9 @@ members = [".", "core", "updater", "mcp-server"]
 #
 # third_party/ironrdp-connector and third_party/ironrdp-client are 0.10.0 and
 # 0.1.0 with standard RDP security (RC4) added, for servers such as xrdp that
-# fall back to it when they have no TLS certificate.
+# fall back to it when they have no TLS certificate. The connector also answers
+# a connect-time Bandwidth Measure Stop, which FreeRDP servers such as GNOME
+# Remote Desktop wait for before licensing.
 #
 # third_party/ironrdp-session is 0.11.0 with bulk-compressed slow-path output
 # decompressed, through one decompressor that Fast-Path output shares. xrdp
