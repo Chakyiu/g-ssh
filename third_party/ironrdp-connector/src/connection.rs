@@ -784,14 +784,36 @@ fn respond_to_connect_time_autodetect(
             let written = encode_send_data_request(user_channel_id, message_channel_id, &response, output)?;
             Written::from_size(written)
         }
-        // Only RTT is answered at connect time. A connect-time Bandwidth Measure
-        // Stop ([MS-RDPBCGR] 2.2.14.1.4) is defined to warrant a Bandwidth Measure
-        // Results reply, and the Network Characteristics Result is informational.
-        // We deliberately send neither: connect-time auto-detect is informational
-        // and the server proceeds to licensing whether or not it receives them, so
-        // skipping them does not stall the sequence. Full connect-time bandwidth
-        // measurement (replying to Bandwidth Measure Stop with Bandwidth Measure
-        // Results) is left for a follow-up.
+        // A connect-time Bandwidth Measure Stop ([MS-RDPBCGR] 2.2.14.1.4) warrants a
+        // Bandwidth Measure Results reply ([MS-RDPBCGR] 2.2.14.2.2). This reply must
+        // be sent: FreeRDP-based servers (for example GNOME Remote Desktop) block in
+        // their AWAIT_BW_RESULT state until they receive it and never proceed to
+        // licensing without it, so omitting it stalls the whole connection. We do not
+        // run a stateful connect-time measurement, so we report the payload the
+        // server handed us over a nominal interval; the figure is an informational
+        // QoS hint and the server proceeds on receipt. A precise measurement (timing
+        // the Start/Payload/Stop window) can refine the reported bandwidth later.
+        AutoDetectRequest::BandwidthMeasureStop {
+            sequence_number,
+            payload,
+            ..
+        } => {
+            use ironrdp_pdu::rdp::autodetect::BW_RESULTS_CONNECT_TIME;
+
+            let byte_count = payload
+                .as_ref()
+                .map_or(0, |p| u32::try_from(p.len()).unwrap_or(u32::MAX));
+            let response = AutoDetectRspPdu::new(AutoDetectResponse::BandwidthMeasureResults {
+                sequence_number,
+                response_type: BW_RESULTS_CONNECT_TIME,
+                time_delta_ms: 1,
+                byte_count,
+            });
+            let written = encode_send_data_request(user_channel_id, message_channel_id, &response, output)?;
+            Written::from_size(written)
+        }
+        // Bandwidth Measure Start and Payload carry no client reply, and the Network
+        // Characteristics Result is informational; nothing to send for those.
         _ => Ok(Written::Nothing),
     }
 }
@@ -989,5 +1011,76 @@ fn create_client_info_pdu(config: &Config, client_addr: &SocketAddr) -> rdp::Cli
     ClientInfoPdu {
         security_header,
         client_info,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ironrdp_core::{WriteBuf, decode};
+    use ironrdp_pdu::mcs;
+    use ironrdp_pdu::rdp::autodetect::{
+        AutoDetectRequest, AutoDetectResponse, AutoDetectRspPdu, BW_RESULTS_CONNECT_TIME, BW_STOP_CONNECT_TIME,
+    };
+    use ironrdp_pdu::x224::X224;
+
+    use super::respond_to_connect_time_autodetect;
+    use crate::Written;
+
+    const USER_CHANNEL: u16 = 1007;
+    const MESSAGE_CHANNEL: u16 = 1003;
+
+    fn decode_autodetect_response(output: &WriteBuf) -> AutoDetectRspPdu {
+        let pdu = decode::<X224<mcs::SendDataRequest<'_>>>(output.filled()).expect("MCS send data request");
+        decode::<AutoDetectRspPdu>(&pdu.0.user_data).expect("auto-detect response")
+    }
+
+    #[test]
+    fn connect_time_bandwidth_stop_gets_results() {
+        let mut output = WriteBuf::new();
+        let written = respond_to_connect_time_autodetect(
+            AutoDetectRequest::BandwidthMeasureStop {
+                sequence_number: 9,
+                request_type: BW_STOP_CONNECT_TIME,
+                payload: Some(vec![0; 32]),
+            },
+            MESSAGE_CHANNEL,
+            USER_CHANNEL,
+            &mut output,
+        )
+        .expect("bandwidth stop reply");
+
+        assert!(written.size().is_some_and(|size| size > 0));
+        match decode_autodetect_response(&output).response {
+            AutoDetectResponse::BandwidthMeasureResults {
+                sequence_number,
+                response_type,
+                time_delta_ms,
+                byte_count,
+            } => {
+                assert_eq!(sequence_number, 9);
+                assert_eq!(response_type, BW_RESULTS_CONNECT_TIME);
+                assert_eq!(time_delta_ms, 1);
+                assert_eq!(byte_count, 32);
+            }
+            other => panic!("expected BandwidthMeasureResults, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn connect_time_bandwidth_start_sends_nothing() {
+        let mut output = WriteBuf::new();
+        let written = respond_to_connect_time_autodetect(
+            AutoDetectRequest::BandwidthMeasureStart {
+                sequence_number: 8,
+                request_type: ironrdp_pdu::rdp::autodetect::BW_START_CONNECT_TIME,
+            },
+            MESSAGE_CHANNEL,
+            USER_CHANNEL,
+            &mut output,
+        )
+        .expect("bandwidth start");
+
+        assert_eq!(written, Written::Nothing);
+        assert!(output.filled().is_empty());
     }
 }
