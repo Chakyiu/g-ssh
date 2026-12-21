@@ -12,13 +12,14 @@ use std::sync::Arc;
 use crate::desktop::{DesktopFrame, PointerButton};
 use clipboard::SharedClipboard;
 use ironrdp_client::config::{ClipboardType, ConfigBuilder, Destination};
-use ironrdp_client::rdp::{RdpClient, RdpInputEvent, RdpOutputEvent};
+use ironrdp_client::output_channel::{self, OutputEventReceiver};
+use ironrdp_client::rdp::{RdpClient, RdpInputEvent, RdpInputSender, RdpOutputEvent};
 use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
 use ironrdp_pdu::input::mouse::{MousePdu, PointerFlags};
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use zeroize::Zeroizing;
 
 /// First desktop, until the view has measured itself and asks for its own size.
@@ -227,12 +228,12 @@ impl RdpTarget {
 
 /// Sends input. The last clone asks the session to end.
 struct RdpSend {
-    input: mpsc::UnboundedSender<RdpInputEvent>,
+    input: RdpInputSender,
 }
 
 impl Drop for RdpSend {
     fn drop(&mut self) {
-        let _ = self.input.send(RdpInputEvent::Close);
+        self.input.request_close();
     }
 }
 
@@ -252,23 +253,25 @@ impl RdpConnection {
         install_tls_provider();
         let (event_tx, event_rx) = async_channel::bounded(8);
         let (frame_tx, frame_rx) = watch::channel(None);
-        let (output_tx, output_rx) = mpsc::channel(2);
-        let mut built = build_client(&target, output_tx);
+        let (output_tx, output_rx) = output_channel::output_channel(2);
+        let built = build_client(&target, output_tx);
         let mut clipboard = None;
-        let input = match &mut built {
+        let (built, input) = match built {
             Ok(client) => {
                 let input = client.input_sender();
-                if target.clipboard {
+                let client = if target.clipboard {
                     let shared = SharedClipboard::new(input.clone(), event_tx.clone());
-                    client.set_clipboard_backend(Box::new(shared.clone()));
-                    clipboard = Some(shared);
-                }
-                input
+                    clipboard = Some(shared.clone());
+                    client.with_cliprdr_backend_factory(Box::new(shared))
+                } else {
+                    client
+                };
+                (Ok(client), input)
             }
             Err(error) => {
                 tracing::warn!(host = %target.host, port = target.port, error, "rdp config rejected");
                 let _ = event_tx.try_send(RdpEvent::Failed(error.clone()));
-                mpsc::unbounded_channel().0
+                (Err(error), RdpInputSender::channel(1).0)
             }
         };
         if let Ok(client) = built {
@@ -387,10 +390,10 @@ impl RdpConnection {
             let _ = self
                 .send
                 .input
-                .send(RdpInputEvent::FastPath(SmallVec::from_slice(packet)));
+                .try_send(RdpInputEvent::FastPath(SmallVec::from_slice(packet)));
         }
         if let Some((width, height)) = resize {
-            let _ = self.send.input.send(RdpInputEvent::Resize {
+            let _ = self.send.input.try_send(RdpInputEvent::Resize {
                 width,
                 height,
                 scale_factor: self.scale.percent(),
@@ -398,7 +401,7 @@ impl RdpConnection {
             });
         }
         if close {
-            let _ = self.send.input.send(RdpInputEvent::Close);
+            self.send.input.request_close();
         }
     }
 }
@@ -420,7 +423,7 @@ fn mouse(x: u16, y: u16, flags: PointerFlags, units: i16) -> FastPathInputEvent 
 }
 
 async fn pump_output(
-    mut output_rx: mpsc::Receiver<RdpOutputEvent>,
+    mut output_rx: OutputEventReceiver,
     event_tx: async_channel::Sender<RdpEvent>,
     frame_tx: watch::Sender<Option<DesktopFrame>>,
     host: String,
@@ -472,17 +475,14 @@ async fn pump_output(
                     })
                     .await;
             }
-            RdpOutputEvent::PointerDefault
-            | RdpOutputEvent::PointerHidden
-            | RdpOutputEvent::PointerPosition { .. }
-            | RdpOutputEvent::PointerBitmap(_) => {}
+            _ => {}
         }
     }
 }
 
 fn build_client(
     target: &RdpTarget,
-    output_tx: mpsc::Sender<RdpOutputEvent>,
+    output_tx: ironrdp_client::output_channel::OutputEventSender,
 ) -> Result<RdpClient, String> {
     let destination = Destination::from_parts(&target.host, target.port);
     let mut builder = ConfigBuilder::new()
@@ -508,6 +508,12 @@ fn build_client(
         // xrdp without a readable TLS certificate answers with standard RDP security
         // whatever the client offers.
         .with_standard_security(true)
+        // GNOME Remote Desktop requires EGFX. IronRDP turns it on by default
+        // only when an H.264 decoder is present; Uncompressed and ClearCodec
+        // are enough for GRD, and Linux/macOS have no decoder unless OpenH264
+        // is enabled.
+        .with_graphics_pipeline(true)
+        .with_h264_decoder(None)
         .with_autologon(true)
         // The view draws its own pointer. The server's sprite would sit on
         // top of it inside the framebuffer.
