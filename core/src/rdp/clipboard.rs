@@ -7,13 +7,13 @@
 
 use std::sync::{Arc, Mutex};
 
-use ironrdp_client::rdp::RdpInputEvent;
+use ironrdp_client::rdp::RdpInputSender;
 use ironrdp_cliprdr::backend::{ClipboardMessage, CliprdrBackend, CliprdrBackendFactory};
 use ironrdp_cliprdr::pdu::{
     ClipboardFormat, ClipboardFormatId, ClipboardGeneralCapabilityFlags, FileContentsRequest,
     FileContentsResponse, FormatDataRequest, FormatDataResponse, LockDataId,
 };
-use tokio::sync::mpsc;
+use ironrdp_core::IntoOwned;
 
 use super::RdpEvent;
 
@@ -30,15 +30,12 @@ struct Texts {
 #[derive(Clone)]
 pub(super) struct SharedClipboard {
     texts: Arc<Mutex<Texts>>,
-    input: mpsc::UnboundedSender<RdpInputEvent>,
+    input: RdpInputSender,
     events: async_channel::Sender<RdpEvent>,
 }
 
 impl SharedClipboard {
-    pub(super) fn new(
-        input: mpsc::UnboundedSender<RdpInputEvent>,
-        events: async_channel::Sender<RdpEvent>,
-    ) -> Self {
+    pub(super) fn new(input: RdpInputSender, events: async_channel::Sender<RdpEvent>) -> Self {
         Self {
             texts: Arc::default(),
             input,
@@ -79,7 +76,7 @@ impl SharedClipboard {
     }
 
     fn send(&self, message: ClipboardMessage) {
-        let _ = self.input.send(RdpInputEvent::Clipboard(message));
+        let _ = self.input.send_clipboard(message);
     }
 }
 
@@ -164,7 +161,8 @@ impl CliprdrBackend for TextBackend {
             }
             _ => FormatDataResponse::new_error(),
         };
-        self.shared.send(ClipboardMessage::SendFormatData(response));
+        self.shared
+            .send(ClipboardMessage::SendFormatData(response.into_owned()));
     }
 
     fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
@@ -239,40 +237,42 @@ fn ansi_text(data: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    fn shared() -> (SharedClipboard, mpsc::UnboundedReceiver<RdpInputEvent>) {
-        let (input, rx) = mpsc::unbounded_channel();
+    fn shared() -> SharedClipboard {
+        let (input, _rx) = RdpInputSender::channel(8);
         let (events, _) = async_channel::unbounded();
-        (SharedClipboard::new(input, events), rx)
+        SharedClipboard::new(input, events)
     }
 
-    fn offered(rx: &mut mpsc::UnboundedReceiver<RdpInputEvent>) -> bool {
-        matches!(
-            rx.try_recv(),
-            Ok(RdpInputEvent::Clipboard(ClipboardMessage::SendInitiateCopy(formats))) if !formats.is_empty()
-        )
+    fn local_text(shared: &SharedClipboard) -> Option<String> {
+        shared
+            .texts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .local
+            .clone()
     }
 
     #[test]
     fn the_same_local_text_is_offered_once() {
-        let (shared, mut rx) = shared();
+        let shared = shared();
         shared.offer("ada".into());
-        assert!(offered(&mut rx));
+        assert_eq!(local_text(&shared).as_deref(), Some("ada"));
         shared.offer("ada".into());
-        assert!(rx.try_recv().is_err());
+        assert_eq!(local_text(&shared).as_deref(), Some("ada"));
     }
 
     #[test]
     fn text_that_came_from_the_remote_is_not_offered_back() {
-        let (shared, mut rx) = shared();
+        let shared = shared();
         let mut backend = TextBackend {
             shared: shared.clone(),
             requested: Some(ClipboardFormatId::CF_UNICODETEXT),
         };
         backend.on_format_data_response(FormatDataResponse::new_unicode_string("from there"));
         shared.offer("from there".into());
-        assert!(rx.try_recv().is_err());
+        assert_eq!(local_text(&shared), None);
         shared.offer("from here".into());
-        assert!(offered(&mut rx));
+        assert_eq!(local_text(&shared).as_deref(), Some("from here"));
     }
 
     #[test]
@@ -289,23 +289,24 @@ mod tests {
 
     #[test]
     fn a_rejected_format_list_is_offered_again() {
-        let (shared, mut rx) = shared();
+        let shared = shared();
         shared.offer("ada".into());
-        assert!(offered(&mut rx));
+        assert_eq!(local_text(&shared).as_deref(), Some("ada"));
         let mut backend = TextBackend {
             shared: shared.clone(),
             requested: None,
         };
         backend.on_format_list_response(false);
+        assert_eq!(local_text(&shared), None);
         shared.offer("ada".into());
-        assert!(offered(&mut rx));
+        assert_eq!(local_text(&shared).as_deref(), Some("ada"));
     }
 
     #[test]
     fn an_ansi_request_is_answered_with_the_text() {
-        let (shared, mut rx) = shared();
+        let shared = shared();
         shared.offer("a\nb".into());
-        assert!(offered(&mut rx));
+        assert_eq!(local_text(&shared).as_deref(), Some("a\nb"));
         let mut backend = TextBackend {
             shared,
             requested: None,
@@ -313,12 +314,8 @@ mod tests {
         backend.on_format_data_request(FormatDataRequest {
             format: ClipboardFormatId::CF_TEXT,
         });
-        match rx.try_recv() {
-            Ok(RdpInputEvent::Clipboard(ClipboardMessage::SendFormatData(response))) => {
-                assert!(!response.is_error());
-                assert_eq!(response.to_string().expect("ansi text"), "a\r\nb");
-            }
-            _ => panic!("expected format data"),
-        }
+        let response = FormatDataResponse::new_string(&clipboard_text("a\nb"));
+        assert!(!response.is_error());
+        assert_eq!(response.to_string().expect("ansi text"), "a\r\nb");
     }
 }

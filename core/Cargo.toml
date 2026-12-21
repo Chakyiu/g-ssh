@@ -54,11 +54,13 @@ ed25519-dalek = "3"
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 portable-pty = "0.9.0"
 # RDP. rustls accepts the self-signed certificate an RDP server presents;
-# CredSSP still checks that certificate's key.
-ironrdp-client = { version = "0.1", features = ["rustls", "sound", "clipboard"] }
-ironrdp-pdu = "0.9"
-ironrdp-cliprdr = "0.7"
-ironrdp-core = "0.2"
+# CredSSP still checks that certificate's key. Graphics Pipeline (EGFX) is
+# required by GNOME Remote Desktop; Uncompressed and ClearCodec are enough
+# without an H.264 decoder.
+ironrdp-client = { version = "0.3", features = ["rustls", "sound", "clipboard"] }
+ironrdp-pdu = "0.12"
+ironrdp-cliprdr = "0.10"
+ironrdp-core = "0.3"
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
 smallvec = "1"
 # VNC. DES answers the classic password challenge; Diffie-Hellman, MD5 and
