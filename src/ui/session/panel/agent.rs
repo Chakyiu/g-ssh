@@ -3754,15 +3754,22 @@ impl ServerPanel {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(scroll)
-            .gap(px(18.))
             .pr(px(2.))
-            .pb(px(12.))
-            .children(bubbles.into_iter().flat_map(|bubbles| {
-                bubbles
-                    .iter()
-                    .enumerate()
-                    .map(|(ix, bubble)| bubble_view(ix, bubble, live == Some(ix), cx))
-            }))
+            // One block, not a column of flex items: each bubble would
+            // otherwise shrink to share the panel instead of scrolling.
+            .child(
+                v_flex()
+                    .w_full()
+                    .flex_none()
+                    .gap(px(18.))
+                    .pb(px(12.))
+                    .children(bubbles.into_iter().flat_map(|bubbles| {
+                        bubbles
+                            .iter()
+                            .enumerate()
+                            .map(|(ix, bubble)| bubble_view(ix, bubble, live == Some(ix), cx))
+                    })),
+            )
     }
 
     fn arm_pace_clock(&mut self, cx: &mut Context<Self>) {
@@ -3904,7 +3911,15 @@ impl ServerPanel {
                             .size(px(13.))
                             .text_color(theme::accent()),
                     )
-                    .child(command_text(&command, cx))
+                    .child(
+                        div()
+                            .id("agent-approval-command")
+                            .flex_1()
+                            .min_w_0()
+                            .max_h(px(160.))
+                            .overflow_y_scroll()
+                            .child(div().w_full().flex_none().child(command_text(&command, cx))),
+                    )
                     .child(
                         div()
                             .flex_none()
@@ -4011,17 +4026,30 @@ impl ServerPanel {
                             .child(question.prompt.clone()),
                     ),
             )
-            .children(question.options.iter().enumerate().map(|(ix, option)| {
-                let label = option.clone();
-                choice_row(("agent-ask-option", ix), label.clone(), false, cx).on_click(
-                    cx.listener(move |this, _, window, cx| {
-                        this.choose_option(label.clone(), window, cx);
-                    }),
-                )
-            }))
             .child(
-                choice_row("agent-ask-other", "Other".into(), other_open, cx)
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_other(window, cx))),
+                v_flex()
+                    .id("agent-ask-options")
+                    .max_h(px(220.))
+                    .overflow_y_scroll()
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .flex_none()
+                            .gap(px(6.))
+                            .children(question.options.iter().enumerate().map(|(ix, option)| {
+                                let label = option.clone();
+                                choice_row(("agent-ask-option", ix), label.clone(), false, cx)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.choose_option(label.clone(), window, cx);
+                                    }))
+                            }))
+                            .child(
+                                choice_row("agent-ask-other", "Other".into(), other_open, cx)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_other(window, cx)
+                                    })),
+                            ),
+                    ),
             )
             .when(other_open, |el| {
                 el.child(
@@ -4102,13 +4130,14 @@ impl ServerPanel {
             .id("agent-queue")
             .flex_none()
             .max_h(px(180.))
-            .gap(px(6.))
             .overflow_y_scroll()
-            .children(
-                queued
-                    .into_iter()
-                    .enumerate()
-                    .map(|(ix, item)| queued_view(ix, &item, cx)),
+            .child(
+                v_flex().w_full().flex_none().gap(px(6.)).children(
+                    queued
+                        .into_iter()
+                        .enumerate()
+                        .map(|(ix, item)| queued_view(ix, &item, cx)),
+                ),
             )
     }
 
@@ -5021,6 +5050,7 @@ fn command_text(command: &str, cx: &App) -> impl IntoElement {
             div()
                 .w_full()
                 .min_w_0()
+                .whitespace_normal()
                 .font_family(font.clone())
                 .text_size(size)
                 .line_height(relative(MONO_LINE_HEIGHT))
