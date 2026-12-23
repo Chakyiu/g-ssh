@@ -24,11 +24,12 @@ use crate::ui::scale::px;
 use gpui::prelude::*;
 use gpui::{
     canvas, deferred, div, img, point, relative, Anchor, AnyElement, App, BackgroundExecutor,
-    Bounds, ClipboardEntry, ClipboardItem, Context, Entity, ImageFormat, ImageSource,
-    MouseDownEvent, ObjectFit, Pixels, Point, ScrollHandle, SharedString, StyleRefinement, Task,
-    Window,
+    Bounds, ClipboardEntry, ClipboardItem, Context, Entity, FocusHandle, Focusable as _,
+    ImageFormat, ImageSource, KeyDownEvent, MouseDownEvent, ObjectFit, Pixels, Point, ScrollHandle,
+    SharedString, StyleRefinement, Task, Window,
 };
 
+use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::text::{TextView, TextViewStyle};
 use gpui_component::{
     button::{Button, ButtonVariants as _},
@@ -2055,6 +2056,7 @@ pub(super) struct Agent {
     /// The agent bubble the stream is still writing.
     live_reply: Option<usize>,
     scroll: ScrollHandle,
+    transcript_focus: FocusHandle,
     flights: Vec<Flight>,
     next_token: u64,
     /// The question box belongs to another chat than the one being updated.
@@ -2073,6 +2075,10 @@ pub(super) struct Agent {
     wait_chars: usize,
     /// A timer is already asking the window to repaint the working clock.
     pace_clock: bool,
+    /// Composer grows to 16 lines / 240px instead of 7.
+    composer_expanded: bool,
+    /// The ellipsis menu under the composer is open.
+    more_open: bool,
 }
 
 #[derive(Clone)]
@@ -2127,6 +2133,7 @@ impl Agent {
             rounds: 0,
             live_reply: None,
             scroll: ScrollHandle::new(),
+            transcript_focus: cx.focus_handle(),
             flights: Vec::new(),
             next_token: 0,
             draft_detached: false,
@@ -2138,6 +2145,8 @@ impl Agent {
             wait_started_ms: None,
             wait_chars: 0,
             pace_clock: false,
+            composer_expanded: false,
+            more_open: false,
         }
     }
 }
@@ -2194,6 +2203,11 @@ impl ServerPanel {
             }))
             .child(self.chat_bar(cx))
             .child(self.transcript(&scroll, cx))
+            .when(
+                self.vault_state.read(cx).manager().is_none()
+                    && error.as_deref() != Some("Unlock the vault to use the agent."),
+                |el| el.child(danger_text("Unlock the vault to use the agent.".into(), cx)),
+            )
             .children(error.map(|error| danger_text(error, cx)))
             .when(phase == Phase::Waiting, |el| el.child(self.status_row(cx)))
             .when(phase == Phase::Approval || phase == Phase::Running, |el| {
@@ -2203,7 +2217,14 @@ impl ServerPanel {
                 el.child(self.question_dock(cx))
             })
             .when(queued > 0, |el| el.child(self.queue_list(cx)))
-            .child(self.composer(attachment, &images, phase == Phase::Idle, &question, cx))
+            .child(self.composer(
+                attachment,
+                &images,
+                phase == Phase::Idle,
+                &question,
+                window,
+                cx,
+            ))
             .into_any_element()
     }
 
@@ -2784,6 +2805,58 @@ impl ServerPanel {
         self.persist_chats(cx);
     }
 
+    fn pick_composer_images(&mut self, cx: &mut Context<Self>) {
+        if self
+            .agent
+            .as_ref()
+            .is_some_and(|agent| agent.images.len() >= MAX_IMAGES)
+        {
+            self.set_error(format!("Only {MAX_IMAGES} images can be attached."));
+            cx.notify();
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let picked = rfd::AsyncFileDialog::new()
+                .set_title("Attach image")
+                .add_filter(
+                    "Images",
+                    &["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff"],
+                )
+                .pick_file()
+                .await;
+            let Some(handle) = picked else {
+                return;
+            };
+            let path = handle.path().to_path_buf();
+            this.update(cx, |panel, cx| match read_image_file(&path) {
+                Ok(Some(image)) => panel.attach_images(vec![image], cx),
+                Ok(None) => {
+                    panel.set_error("That image could not be read.");
+                    cx.notify();
+                }
+                Err(reason) => {
+                    panel.set_error(reason);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn toggle_composer_expand(&mut self, cx: &mut Context<Self>) {
+        let Some(agent) = &mut self.agent else {
+            return;
+        };
+        agent.composer_expanded = !agent.composer_expanded;
+        let expanded = agent.composer_expanded;
+        let question = agent.question.clone();
+        question.update(cx, |state, cx| {
+            state.set_auto_grow(1, if expanded { 16 } else { 7 }, cx);
+        });
+        cx.notify();
+    }
+
     fn remove_image(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some(agent) = &mut self.agent else {
             return;
@@ -3076,7 +3149,7 @@ impl ServerPanel {
         }
         agent.wait_chars = text.chars().count();
         let detached = agent.draft_detached;
-        if !detached {
+        if !detached && transcript_near_tail(agent.scroll.offset().y, agent.scroll.max_offset().y) {
             agent.scroll.scroll_to_bottom();
         }
         cx.notify();
@@ -3127,7 +3200,14 @@ impl ServerPanel {
                 let ix = self.settle_live_text(reply.text.trim());
                 self.attach_pace(ix, tokens);
                 if let Some(agent) = &mut self.agent {
-                    agent.scroll.scroll_to_bottom();
+                    if !agent.draft_detached
+                        && transcript_near_tail(
+                            agent.scroll.offset().y,
+                            agent.scroll.max_offset().y,
+                        )
+                    {
+                        agent.scroll.scroll_to_bottom();
+                    }
                     if reply.calls.is_empty() {
                         agent.transcript.push(ApiTurn::Assistant {
                             text: reply.text,
@@ -3748,13 +3828,25 @@ impl ServerPanel {
     fn transcript(&self, scroll: &ScrollHandle, cx: &Context<Self>) -> impl IntoElement {
         let live = self.agent.as_ref().and_then(|agent| agent.live_reply);
         let bubbles = self.agent.as_ref().map(|agent| &agent.bubbles);
+        let focus = self
+            .agent
+            .as_ref()
+            .map(|agent| agent.transcript_focus.clone());
+        let can_scroll = scroll.max_offset().y > px(0.);
         v_flex()
             .id("agent-transcript")
+            .relative()
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(scroll)
-            .pr(px(2.))
+            .pr(px(14.))
+            .when(can_scroll, |el| {
+                el.when_some(focus, |el, focus| el.track_focus(&focus).tab_index(0))
+            })
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.scroll_transcript_key(event, window, cx);
+            }))
             // One block, not a column of flex items: each bubble would
             // otherwise shrink to share the panel instead of scrolling.
             .child(
@@ -3770,6 +3862,27 @@ impl ServerPanel {
                             .map(|(ix, bubble)| bubble_view(ix, bubble, live == Some(ix), cx))
                     })),
             )
+            .vertical_scrollbar(scroll)
+    }
+
+    fn scroll_transcript_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(agent) = &self.agent else {
+            return;
+        };
+        if !agent.transcript_focus.is_focused(window) {
+            return;
+        }
+        let scroll = agent.scroll.clone();
+        if !scroll_transcript(&scroll, event.keystroke.key.as_str()) {
+            return;
+        }
+        cx.stop_propagation();
+        cx.notify();
     }
 
     fn arm_pace_clock(&mut self, cx: &mut Context<Self>) {
@@ -3917,7 +4030,7 @@ impl ServerPanel {
                             .flex_1()
                             .min_w_0()
                             .max_h(px(160.))
-                            .overflow_y_scroll()
+                            .overflow_y_scrollbar()
                             .child(div().w_full().flex_none().child(command_text(&command, cx))),
                     )
                     .child(
@@ -4030,7 +4143,7 @@ impl ServerPanel {
                 v_flex()
                     .id("agent-ask-options")
                     .max_h(px(220.))
-                    .overflow_y_scroll()
+                    .overflow_y_scrollbar()
                     .child(
                         v_flex()
                             .w_full()
@@ -4130,7 +4243,7 @@ impl ServerPanel {
             .id("agent-queue")
             .flex_none()
             .max_h(px(180.))
-            .overflow_y_scroll()
+            .overflow_y_scrollbar()
             .child(
                 v_flex().w_full().flex_none().gap(px(6.)).children(
                     queued
@@ -4145,8 +4258,9 @@ impl ServerPanel {
         &self,
         attachment: Option<SelectionCite>,
         images: &[ChatImage],
-        can_send: bool,
+        idle: bool,
         question: &Entity<TextareaState>,
+        window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let has_draft = !question.read(cx).value().trim().is_empty()
@@ -4157,56 +4271,99 @@ impl ServerPanel {
             .agent
             .as_ref()
             .is_some_and(|agent| !agent.queue.is_empty());
-        let send_tip = if can_send && !has_draft && queued {
+        let locked = self.vault_state.read(cx).manager().is_none();
+        let expanded = self
+            .agent
+            .as_ref()
+            .is_some_and(|agent| agent.composer_expanded);
+        let more_open = self.agent.as_ref().is_some_and(|agent| agent.more_open);
+        let focused = question.read(cx).focus_handle(cx).is_focused(window);
+        let model = self
+            .vault_state
+            .read(cx)
+            .manager()
+            .map(|manager| manager.agent_settings().model.trim().to_string())
+            .unwrap_or_default();
+        let model_empty = model.is_empty();
+        let model_label = if model_empty {
+            "Set model".to_string()
+        } else {
+            model.clone()
+        };
+        let model_tip = if model_empty {
+            "Set model".to_string()
+        } else {
+            model
+        };
+        let narrow = self.laid_out_width(window, cx) <= 260.5;
+        let at_image_limit = images.len() >= MAX_IMAGES;
+        let send_enabled = !locked && ((idle && (has_draft || queued)) || (!idle && has_draft));
+        let stop = !idle && !has_draft;
+        let more_bounds = Rc::new(Cell::new(Bounds::default()));
+        let more_anchor = Rc::new(Cell::new(Point::default()));
+        let more_probe = more_bounds.clone();
+        let more_anchor_probe = more_anchor.clone();
+        let send_tip = if stop {
+            "Stop"
+        } else if idle && !has_draft && queued {
             "Send queued"
+        } else if !idle && has_draft {
+            queue_shortcut()
         } else {
             send_shortcut()
         };
+        let plus_tip = if at_image_limit {
+            "Only 4 images can be attached."
+        } else {
+            "Attach image"
+        };
         v_flex()
+            .id("agent-composer")
+            .relative()
             .flex_none()
-            .rounded(px(16.))
-            .border_1()
-            .border_color(theme::border())
-            .bg(theme::field())
-            .overflow_hidden()
-            .children(attachment.map(|cite| {
-                h_flex().px(px(8.)).pt(px(8.)).child(selection_chip(
-                    "agent-cite-live",
-                    "agent-cite-live",
-                    &cite,
-                    true,
-                    cx,
-                ))
-            }))
-            .when(!images.is_empty(), |el| {
-                el.child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap(px(6.))
-                        .px(px(8.))
-                        .pt(px(8.))
-                        .children(
-                            images
-                                .iter()
-                                .enumerate()
-                                .map(|(ix, image)| draft_image(ix, image, cx)),
-                        ),
-                )
-            })
+            .gap(px(8.))
             .child(
-                h_flex()
-                    .items_end()
-                    .gap(px(4.))
-                    .pl(px(12.))
-                    .pr(px(6.))
-                    .py(px(4.))
+                v_flex()
+                    .min_h(px(52.))
+                    .px(px(14.))
+                    .py(px(12.))
+                    .rounded(px(16.))
+                    .border_1()
+                    .border_color(if focused {
+                        theme::border_focused()
+                    } else {
+                        theme::border()
+                    })
+                    .bg(theme::field())
+                    .overflow_hidden()
+                    .children(attachment.map(|cite| {
+                        h_flex().pb(px(8.)).child(selection_chip(
+                            "agent-cite-live",
+                            "agent-cite-live",
+                            &cite,
+                            true,
+                            cx,
+                        ))
+                    }))
+                    .when(!images.is_empty(), |el| {
+                        el.child(
+                            h_flex().flex_wrap().gap(px(6.)).pb(px(8.)).children(
+                                images
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(ix, image)| draft_image(ix, image, cx)),
+                            ),
+                        )
+                    })
                     .child(
                         Textarea::new(question)
                             .appearance(false)
                             .bordered(false)
+                            .disabled(locked)
                             .text_size(chat_text())
-                            .px(px(2.))
-                            .flex_1()
+                            .line_height(px(18.))
+                            .when(expanded, |area| area.max_h(px(240.)))
+                            .w_full()
                             .on_paste(move |item, _, cx| {
                                 let images = match pasted_images(item) {
                                     Ok(images) if images.is_empty() => return false,
@@ -4227,54 +4384,200 @@ impl ServerPanel {
                                     .is_ok()
                                     && !keep_text
                             }),
-                    )
+                    ),
+            )
+            .child(
+                h_flex()
+                    .h(px(32.))
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
                     .child(
-                        Button::new("agent-open-settings")
-                            .xsmall()
-                            .ghost()
-                            .icon(Icon::empty().path("icons/settings.svg"))
-                            .tooltip("Settings")
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                cx.emit(ServerPanelEvent::OpenAgentSettings);
-                            })),
+                        h_flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .min_w_0()
+                            .child(composer_icon(
+                                "agent-attach",
+                                "icons/plus.svg",
+                                plus_tip,
+                                locked || at_image_limit,
+                                false,
+                                cx.listener(|this, _, _, cx| this.pick_composer_images(cx)),
+                            ))
+                            .child(
+                                div()
+                                    .size(px(28.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        Icon::empty()
+                                            .path("icons/sparkles.svg")
+                                            .size(px(16.))
+                                            .text_color(theme::text_dim()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("agent-model")
+                                    .max_w(px(if narrow { 72. } else { 120. }))
+                                    .px(px(6.))
+                                    .py(px(4.))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(gpui::transparent_black())
+                                    .when(!locked, |el| {
+                                        el.cursor_pointer()
+                                            .focusable()
+                                            .tab_stop(true)
+                                            .focus_visible(|style| {
+                                                style.border_color(theme::accent())
+                                            })
+                                            .hover(|style| style.bg(theme::element_hover()))
+                                            .on_click(cx.listener(|_, _, _, cx| {
+                                                cx.emit(ServerPanelEvent::OpenAgentSettings);
+                                            }))
+                                    })
+                                    .tooltip({
+                                        let tip = model_tip.clone();
+                                        move |window, cx| {
+                                            Tooltip::new(tip.clone()).build(window, cx)
+                                        }
+                                    })
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(13.))
+                                            .text_color(if model_empty {
+                                                theme::text_placeholder()
+                                            } else {
+                                                theme::muted_gray()
+                                            })
+                                            .child(model_label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .relative()
+                                    .child(composer_icon(
+                                        "agent-more",
+                                        "icons/ellipsis.svg",
+                                        "More",
+                                        locked,
+                                        false,
+                                        cx.listener(|this, _, _, cx| {
+                                            if let Some(agent) = &mut this.agent {
+                                                agent.more_open = !agent.more_open;
+                                                agent.history_open = false;
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(
+                                        canvas(
+                                            move |bounds, _, _| {
+                                                more_probe.set(bounds);
+                                                let corner = bounds.corner(Anchor::TopLeft);
+                                                more_anchor_probe
+                                                    .set(point(corner.x, corner.y - px(4.)));
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .size_full(),
+                                    ),
+                            ),
                     )
                     .child(
                         h_flex()
                             .flex_none()
-                            .gap(px(4.))
-                            .when(!can_send && has_draft, |row| {
-                                row.child(
-                                    Button::new("agent-queue")
-                                        .xsmall()
-                                        .primary()
-                                        .icon(Icon::empty().path("icons/arrow-up.svg"))
-                                        .tooltip(queue_shortcut())
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.send_composer(window, cx);
-                                        })),
-                                )
-                            })
-                            .child(if can_send {
-                                Button::new("agent-send")
-                                    .xsmall()
-                                    .primary()
-                                    .icon(Icon::empty().path("icons/arrow-up.svg"))
-                                    .tooltip(send_tip)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.send_composer(window, cx);
-                                    }))
-                                    .into_any_element()
-                            } else {
-                                Button::new("agent-stop")
-                                    .xsmall()
-                                    .primary()
-                                    .icon(Icon::empty().path("icons/square.svg"))
-                                    .tooltip("Stop")
-                                    .on_click(cx.listener(|this, _, _, cx| this.stop_agent(cx)))
-                                    .into_any_element()
-                            }),
+                            .items_center()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .id("agent-mic")
+                                    .size(px(28.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .opacity(0.4)
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("Voice input is not available")
+                                            .build(window, cx)
+                                    })
+                                    .child(
+                                        Icon::empty()
+                                            .path("icons/mic.svg")
+                                            .size(px(16.))
+                                            .text_color(theme::text_dim()),
+                                    ),
+                            )
+                            .child(composer_icon(
+                                "agent-expand",
+                                "icons/chevron-down.svg",
+                                if expanded {
+                                    "Collapse composer"
+                                } else {
+                                    "Expand composer"
+                                },
+                                locked,
+                                expanded,
+                                cx.listener(|this, _, _, cx| this.toggle_composer_expand(cx)),
+                            ))
+                            .child(composer_send(stop, send_enabled, send_tip, cx)),
                     ),
             )
+            .when(more_open, |el| {
+                el.child(
+                    deferred(AnchoredToTrigger {
+                        anchor: Anchor::BottomLeft,
+                        anchor_point: more_anchor,
+                        margin: px(8.),
+                        child: div()
+                            .id("agent-more-menu")
+                            .occlude()
+                            .w(px(180.))
+                            .py(px(4.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(theme::border())
+                            .bg(theme::pop_surface())
+                            .shadow_md()
+                            .on_mouse_down_out(cx.listener(
+                                move |this, event: &MouseDownEvent, _, cx| {
+                                    if more_bounds.get().contains(&event.position) {
+                                        return;
+                                    }
+                                    if let Some(agent) = &mut this.agent {
+                                        agent.more_open = false;
+                                    }
+                                    cx.notify();
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .id("agent-more-settings")
+                                    .w_full()
+                                    .px(px(10.))
+                                    .py(px(6.))
+                                    .cursor_pointer()
+                                    .text_size(px(13.))
+                                    .text_color(cx.theme().foreground)
+                                    .hover(|style| style.bg(theme::element_hover()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(agent) = &mut this.agent {
+                                            agent.more_open = false;
+                                        }
+                                        cx.emit(ServerPanelEvent::OpenAgentSettings);
+                                    }))
+                                    .child("Agent settings"),
+                            )
+                            .into_any_element(),
+                    })
+                    .with_priority(100),
+                )
+            })
     }
 }
 
@@ -4383,7 +4686,7 @@ fn chat_menu(
         }))
         .w(px(240.))
         .max_h(px(280.))
-        .overflow_y_scroll()
+        .overflow_y_scrollbar()
         .py(px(4.))
         .rounded(px(8.))
         .border_1()
@@ -4854,6 +5157,117 @@ fn selection_chip(
             })
             .build(window, cx)
         })
+}
+
+fn transcript_near_tail(offset_y: Pixels, max_offset_y: Pixels) -> bool {
+    max_offset_y + offset_y <= px(8.)
+}
+
+fn scroll_transcript(scroll: &ScrollHandle, key: &str) -> bool {
+    let max = scroll.max_offset().y;
+    if max <= px(0.) {
+        return false;
+    }
+    let mut offset = scroll.offset();
+    let page = scroll.bounds().size.height;
+    offset.y = match key {
+        "pageup" => (offset.y + page).min(px(0.)),
+        "pagedown" => (offset.y - page).max(-max),
+        "home" => px(0.),
+        "end" => -max,
+        _ => return false,
+    };
+    scroll.set_offset(offset);
+    true
+}
+
+fn composer_icon(
+    id: &'static str,
+    icon: &'static str,
+    tip: &'static str,
+    disabled: bool,
+    rotated: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let mut glyph = Icon::empty()
+        .path(icon)
+        .size(px(16.))
+        .text_color(theme::text_dim());
+    if rotated {
+        glyph = glyph.rotate(gpui::percentage(0.5));
+    }
+    div()
+        .id(id)
+        .size(px(28.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .when(!disabled, |el| {
+            el.cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(|style| style.border_color(theme::accent()))
+                .hover(|style| style.bg(theme::element_hover()))
+                .on_click(on_click)
+        })
+        .when(disabled, |el| el.opacity(0.4))
+        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+        .child(glyph)
+}
+
+fn composer_send(
+    stop: bool,
+    enabled: bool,
+    tip: &'static str,
+    cx: &Context<ServerPanel>,
+) -> impl IntoElement {
+    let icon = if stop {
+        "icons/square.svg"
+    } else {
+        "icons/arrow-up.svg"
+    };
+    let fill = if stop {
+        theme::element()
+    } else if enabled {
+        theme::accent()
+    } else {
+        theme::element()
+    };
+    let ink = if stop {
+        theme::text()
+    } else if enabled {
+        theme::accent_ink()
+    } else {
+        theme::text_dim()
+    };
+    div()
+        .id("agent-send")
+        .size(px(28.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .bg(fill)
+        .when(enabled || stop, |el| {
+            el.cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(|style| style.border_color(theme::accent()))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if stop {
+                        this.stop_agent(cx);
+                    } else {
+                        this.send_composer(window, cx);
+                    }
+                }))
+        })
+        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+        .child(Icon::empty().path(icon).size(px(16.)).text_color(ink))
 }
 
 fn send_shortcut() -> &'static str {
@@ -6045,6 +6459,15 @@ mod tests {
         assert_eq!(&typed[..2], b"\x05\x15");
         assert_eq!(*typed.last().unwrap(), b'\r');
         assert!(std::str::from_utf8(&typed[2..typed.len() - 1]).unwrap() == "ls");
+    }
+
+    #[test]
+    fn follow_tail_holds_within_eight_pixels() {
+        assert!(transcript_near_tail(px(0.), px(0.)));
+        assert!(transcript_near_tail(px(-100.), px(100.)));
+        assert!(transcript_near_tail(px(-92.), px(100.)));
+        assert!(!transcript_near_tail(px(-91.), px(100.)));
+        assert!(!transcript_near_tail(px(0.), px(100.)));
     }
 
     #[test]
