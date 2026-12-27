@@ -183,6 +183,8 @@ impl TabColor {
 
 pub struct TerminalView {
     _event_task: Task<()>,
+    /// Stable id the agent uses to name this shell across tab switches.
+    pub(crate) agent_id: String,
     pub(crate) shell: ShellHandle,
     /// The remote file this tab was opened to edit. Its name goes on the tab.
     pub(crate) edited_file: Option<String>,
@@ -326,6 +328,7 @@ impl TerminalView {
 
         Self {
             _event_task: event_task,
+            agent_id: uuid::Uuid::new_v4().to_string(),
             shell,
             edited_file: None,
             tab_title: None,

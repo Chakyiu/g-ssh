@@ -62,10 +62,13 @@ OpenAI. Ollama is a local URL with an empty key. The models are the ones
 the endpoint reports. The API key is stored in the vault and stays on this
 computer. The system prompt is edited in Settings.
 
-The model can ask to type one command into that terminal. The exact
+The model can ask to type one command into the selected terminal. The exact
 command is shown and runs after Allow, or when its program is on the
 always-allow list. `ls` on that list allows `ls -la`. A line that starts
 another program still asks. The agent then reads what the terminal prints.
+It can list, open, switch, and close terminals and connections, and the
+chat keeps the selected terminal so later work resumes there. A stale or
+dead terminal is reported; the command is not moved to another shell.
 Chats are saved per host on this computer.
 
 ## Vault

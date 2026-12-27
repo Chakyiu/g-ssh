@@ -654,7 +654,7 @@ impl ServerSession {
         .detach();
     }
 
-    fn activate_terminal(&mut self, ix: usize, cx: &mut Context<Self>) {
+    pub(crate) fn activate_terminal(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix >= self.terminals.len() {
             return;
         }
@@ -673,7 +673,7 @@ impl ServerSession {
 
     /// Close one tab. Dropping the view drops the last handle to its shell,
     /// which closes the channel. The last tab cannot be closed.
-    fn close_terminal(&mut self, ix: usize, cx: &mut Context<Self>) {
+    pub(crate) fn close_terminal(&mut self, ix: usize, cx: &mut Context<Self>) {
         if self.terminals.len() < 2 || ix >= self.terminals.len() {
             return;
         }

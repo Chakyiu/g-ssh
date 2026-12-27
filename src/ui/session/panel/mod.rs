@@ -508,6 +508,10 @@ impl ServerPanel {
             .into_any_element()
     }
 
+    pub(crate) fn save_agent_chats(&mut self, cx: &gpui::App) {
+        self.persist_chats(cx);
+    }
+
     pub(crate) fn vault(&self) -> Entity<VaultState> {
         self.vault_state.clone()
     }

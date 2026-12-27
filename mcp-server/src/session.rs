@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gssh::ssh::connection::{ForwardKind, ForwardSpec};
+use gssh::ssh::shell::ShellHandle;
 use gssh::ssh::{ForwardState, SshConnection, SshConnectionEvent};
 use serde::Serialize;
 use tokio::task::JoinHandle;
@@ -25,6 +26,7 @@ const MAX_CAPTURE: usize = 256 * 1024;
 pub struct App {
     vault: Mutex<gssh::vault::VaultManager>,
     sessions: Mutex<HashMap<Uuid, SessionSlot>>,
+    selected: Mutex<Option<(Uuid, String)>>,
     gate: tokio::sync::Mutex<()>,
     connect_timeout: Duration,
     exec_timeout: Duration,
@@ -48,6 +50,13 @@ struct LiveSession {
     alive: Arc<AtomicBool>,
     forwards: Arc<Mutex<HashMap<String, ForwardState>>>,
     hops: Arc<Vec<String>>,
+    shells: Arc<Mutex<Vec<LiveShell>>>,
+}
+
+#[derive(Clone)]
+struct LiveShell {
+    id: String,
+    shell: ShellHandle,
 }
 
 impl App {
@@ -58,6 +67,7 @@ impl App {
         Ok(Self {
             vault: Mutex::new(vault),
             sessions: Mutex::new(HashMap::new()),
+            selected: Mutex::new(None),
             gate: tokio::sync::Mutex::new(()),
             connect_timeout: timeout_from_env(
                 "GSSH_MCP_CONNECT_TIMEOUT_SECS",
@@ -204,6 +214,295 @@ impl App {
             None
         }
     }
+
+    fn live_by_id(&self, id: Uuid) -> Option<LiveSession> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|slot| slot.live.clone())
+    }
+
+    fn host_id(&self, host: &str) -> Result<Uuid, String> {
+        let vault = self.vault.lock().unwrap();
+        hosts::find_host(&vault, host)
+    }
+
+    pub fn list_sessions(&self) -> Result<String, String> {
+        let selected = self.selected.lock().unwrap().clone();
+        let sessions = self.sessions.lock().unwrap();
+        let mut connections = Vec::new();
+        for (id, slot) in sessions.iter() {
+            let alive = slot.live.alive.load(Ordering::SeqCst);
+            let shells = slot.live.shells.lock().unwrap();
+            let terminals: Vec<serde_json::Value> = shells
+                .iter()
+                .map(|shell| {
+                    serde_json::json!({
+                        "id": shell.id,
+                        "alive": alive,
+                        "selected": selected.as_ref().is_some_and(|(_, term)| term == &shell.id),
+                    })
+                })
+                .collect();
+            connections.push(serde_json::json!({
+                "id": id,
+                "status": if alive { "live" } else { "dead" },
+                "selected": selected.as_ref().is_some_and(|(conn, _)| conn == id),
+                "terminals": terminals,
+            }));
+        }
+        serde_json::to_string_pretty(&serde_json::json!({
+            "selected": selected.map(|(connection, terminal)| serde_json::json!({
+                "connection": connection,
+                "terminal": terminal,
+            })),
+            "connections": connections,
+        }))
+        .map_err(|e| e.to_string())
+    }
+
+    pub async fn open_connection(&self, host: &str) -> Result<String, String> {
+        let live = self.session_for(host).await?;
+        let id = self.host_id(host)?;
+        if live.shells.lock().unwrap().is_empty() {
+            self.open_terminal_on(&live, id).await?;
+        } else if let Some(term) = live
+            .shells
+            .lock()
+            .unwrap()
+            .first()
+            .map(|shell| shell.id.clone())
+        {
+            *self.selected.lock().unwrap() = Some((id, term));
+        }
+        self.list_sessions()
+    }
+
+    pub async fn open_terminal(&self, host: Option<&str>) -> Result<String, String> {
+        let id = if let Some(host) = host.filter(|host| !host.trim().is_empty()) {
+            self.host_id(host)?
+        } else {
+            self.selected
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(id, _)| *id)
+                .ok_or_else(|| "open_terminal needs a connection.".to_string())?
+        };
+        let live = if let Some(live) = self.take_alive(id) {
+            live
+        } else {
+            return Err(self.stale_connection(id));
+        };
+        self.open_terminal_on(&live, id).await?;
+        self.list_sessions()
+    }
+
+    async fn open_terminal_on(&self, live: &LiveSession, id: Uuid) -> Result<String, String> {
+        if !live.alive.load(Ordering::SeqCst) {
+            return Err(self.stale_connection(id));
+        }
+        if live.shells.lock().unwrap().len() >= 8 {
+            return Err("Close a terminal before opening another on this connection.".into());
+        }
+        let shell = live
+            .conn
+            .open_shell(24, 80)
+            .await
+            .map_err(|e| e.to_string())?;
+        crate::term::wait_until_ready(&shell).await?;
+        let term_id = Uuid::new_v4().to_string();
+        live.shells.lock().unwrap().push(LiveShell {
+            id: term_id.clone(),
+            shell,
+        });
+        *self.selected.lock().unwrap() = Some((id, term_id.clone()));
+        Ok(term_id)
+    }
+
+    pub fn switch_session(
+        &self,
+        host: Option<&str>,
+        terminal: Option<&str>,
+    ) -> Result<String, String> {
+        if let Some(terminal) = terminal.filter(|value| !value.trim().is_empty()) {
+            let found = self.find_terminal(terminal)?;
+            *self.selected.lock().unwrap() = Some(found);
+            return self.list_sessions();
+        }
+        let host = host
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| "switch_session needs a connection or a terminal.".to_string())?;
+        let id = self.host_id(host)?;
+        let live = self
+            .live_by_id(id)
+            .ok_or_else(|| self.stale_connection(id))?;
+        if !live.alive.load(Ordering::SeqCst) {
+            return Err(self.stale_connection(id));
+        }
+        let term = live
+            .shells
+            .lock()
+            .unwrap()
+            .first()
+            .map(|shell| shell.id.clone())
+            .ok_or_else(|| format!("Connection {id} has no terminal. Call open_terminal."))?;
+        *self.selected.lock().unwrap() = Some((id, term));
+        self.list_sessions()
+    }
+
+    pub fn close_terminal(&self, terminal: &str) -> Result<String, String> {
+        let terminal = terminal.trim();
+        if terminal.is_empty() {
+            return Err("close_terminal needs a terminal.".into());
+        }
+        let sessions = self.sessions.lock().unwrap();
+        for slot in sessions.values() {
+            let mut shells = slot.live.shells.lock().unwrap();
+            if let Some(ix) = shells.iter().position(|shell| shell.id == terminal) {
+                shells.remove(ix);
+                drop(shells);
+                drop(sessions);
+                let mut selected = self.selected.lock().unwrap();
+                if selected.as_ref().is_some_and(|(_, id)| id == terminal) {
+                    *selected = None;
+                }
+                return Ok(format!("Closed terminal {terminal}."));
+            }
+        }
+        Err(self.stale_terminal(terminal))
+    }
+
+    pub fn close_connection(&self, host: &str) -> Result<String, String> {
+        let id = self.host_id(host)?;
+        let removed = self.sessions.lock().unwrap().remove(&id);
+        if removed.is_none() {
+            return Err(self.stale_connection(id));
+        }
+        let mut selected = self.selected.lock().unwrap();
+        if selected.as_ref().is_some_and(|(conn, _)| *conn == id) {
+            *selected = None;
+        }
+        Ok(format!("Closed connection {id}."))
+    }
+
+    pub async fn terminal_run(
+        &self,
+        command: &str,
+        host: Option<&str>,
+        terminal: Option<&str>,
+    ) -> Result<String, String> {
+        if let Some(error) = policy::command_error(command) {
+            return Err(error);
+        }
+        let (id, term_id, shell) = self.resolve_shell(host, terminal)?;
+        match crate::term::run_in_terminal(shell, command.to_string()).await {
+            Ok(output) => Ok(format!("connection: {id}\nterminal: {term_id}\n\n{output}")),
+            Err(error) => Err(format!(
+                "{error}\nconnection: {id}\nterminal: {term_id}\n{}",
+                self.list_sessions().unwrap_or_default()
+            )),
+        }
+    }
+
+    fn resolve_shell(
+        &self,
+        host: Option<&str>,
+        terminal: Option<&str>,
+    ) -> Result<(Uuid, String, ShellHandle), String> {
+        if let Some(terminal) = terminal.filter(|value| !value.trim().is_empty()) {
+            let (id, term) = self.find_terminal(terminal)?;
+            let live = self
+                .live_by_id(id)
+                .ok_or_else(|| self.stale_terminal(terminal))?;
+            if !live.alive.load(Ordering::SeqCst) {
+                return Err(self.stale_terminal(terminal));
+            }
+            let shell = live
+                .shells
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|shell| shell.id == term)
+                .map(|shell| shell.shell.clone())
+                .ok_or_else(|| self.stale_terminal(terminal))?;
+            return Ok((id, term, shell));
+        }
+        let selected = self.selected.lock().unwrap().clone();
+        let (id, term) = if let Some(host) = host.filter(|value| !value.trim().is_empty()) {
+            let id = self.host_id(host)?;
+            let live = self
+                .live_by_id(id)
+                .ok_or_else(|| self.stale_connection(id))?;
+            let term = live
+                .shells
+                .lock()
+                .unwrap()
+                .first()
+                .map(|shell| shell.id.clone())
+                .ok_or_else(|| format!("Connection {id} has no terminal."))?;
+            (id, term)
+        } else {
+            selected.ok_or_else(|| {
+                "No terminal is selected. Call open_connection or switch_session.".to_string()
+            })?
+        };
+        let live = self
+            .live_by_id(id)
+            .ok_or_else(|| self.stale_connection(id))?;
+        if !live.alive.load(Ordering::SeqCst) {
+            return Err(self.stale_terminal(&term));
+        }
+        let shell = live
+            .shells
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|shell| shell.id == term)
+            .map(|shell| shell.shell.clone())
+            .ok_or_else(|| self.stale_terminal(&term))?;
+        Ok((id, term, shell))
+    }
+
+    fn find_terminal(&self, terminal: &str) -> Result<(Uuid, String), String> {
+        let found = {
+            let sessions = self.sessions.lock().unwrap();
+            let mut found = None;
+            for (id, slot) in sessions.iter() {
+                if slot
+                    .live
+                    .shells
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|shell| shell.id == terminal)
+                {
+                    found = Some((*id, slot.live.alive.load(Ordering::SeqCst)));
+                    break;
+                }
+            }
+            found
+        };
+        match found {
+            Some((id, true)) => Ok((id, terminal.to_string())),
+            Some((_, false)) | None => Err(self.stale_terminal(terminal)),
+        }
+    }
+
+    fn stale_terminal(&self, terminal: &str) -> String {
+        format!(
+            "The terminal {terminal} is stale or dead. In-flight work on that terminal was not moved.\n{}",
+            self.list_sessions().unwrap_or_default()
+        )
+    }
+
+    fn stale_connection(&self, id: Uuid) -> String {
+        format!(
+            "The connection {id} is stale or dead. In-flight work on that connection was not moved.\n{}",
+            self.list_sessions().unwrap_or_default()
+        )
+    }
 }
 
 fn timeout_from_env(name: &str, default: u64) -> Result<Duration, String> {
@@ -243,6 +542,7 @@ async fn connect_route(
         alive,
         forwards,
         hops,
+        shells: Arc::new(Mutex::new(Vec::new())),
     };
     match tokio::time::timeout(timeout, rx).await {
         Ok(Ok(Ok(()))) => Ok((live, task)),

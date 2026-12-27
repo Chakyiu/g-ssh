@@ -156,6 +156,12 @@ pub(super) struct SavedChat {
     /// When the current model request started, as unix milliseconds.
     #[serde(default)]
     pub wait_started_ms: Option<u64>,
+    /// Connection the agent last selected. Absent on an older chat.
+    #[serde(default)]
+    pub target_connection: Option<String>,
+    /// Terminal the agent last selected. Absent on an older chat.
+    #[serde(default)]
+    pub target_terminal: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +202,8 @@ impl SavedChat {
             error: None,
             live_reply: None,
             wait_started_ms: None,
+            target_connection: None,
+            target_terminal: None,
         }
     }
 
