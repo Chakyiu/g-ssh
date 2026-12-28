@@ -316,6 +316,33 @@ impl LocalTerminal {
         cx.notify();
     }
 
+    pub(crate) fn activate_shell(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.activate(index, cx);
+    }
+
+    pub(crate) fn close_shell_at(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.close_shell(index, cx);
+    }
+
+    pub(crate) fn agent_shells(
+        &self,
+        cx: &gpui::App,
+    ) -> Vec<(String, gssh::ssh::shell::ShellHandle, bool, bool)> {
+        self.shells
+            .iter()
+            .enumerate()
+            .map(|(ix, shell)| {
+                let view = shell.view.read(cx);
+                (
+                    view.agent_id.clone(),
+                    view.shell.clone(),
+                    !shell.exited,
+                    ix == self.active,
+                )
+            })
+            .collect()
+    }
+
     fn close_shell(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.shells.len() <= 1 || index >= self.shells.len() {
             return;

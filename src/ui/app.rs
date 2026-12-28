@@ -230,7 +230,7 @@ pub struct AppView {
     hint_task: Option<Task<()>>,
     /// Writes the vault once small changes stop coming, see `save_vault_soon`.
     vault_save_task: Option<Task<()>>,
-    vault_state: Entity<VaultState>,
+    pub(crate) vault_state: Entity<VaultState>,
     servers_view: Entity<ServersView>,
     sidebar: Entity<Sidebar>,
     /// Host and key the open form already warned about; see
@@ -254,14 +254,14 @@ pub struct AppView {
     tabs_owed_after_unlock: Option<OpenTabs>,
     status: String,
     status_clear_task: Option<Task<()>>,
-    window_handle: AnyWindowHandle,
+    pub(crate) window_handle: AnyWindowHandle,
     file_associations: SharedFileAssociations,
-    tabs: Vec<Entity<ServerSession>>,
+    pub(crate) tabs: Vec<Entity<ServerSession>>,
     active_tab: usize,
     /// Terminal and SFTP tabs, including splits across connections.
     workspace: Entity<Workspace>,
     /// A shell on this computer. It stays up when the user switches away.
-    local_terminal: Entity<LocalTerminal>,
+    pub(crate) local_terminal: Entity<LocalTerminal>,
     /// The local tab is the one in front of the workspace strip.
     showing_local: bool,
 }
@@ -970,7 +970,7 @@ impl AppView {
         }
     }
 
-    fn tab_index_for_host(&self, server_id: &str, cx: &App) -> Option<usize> {
+    pub(crate) fn tab_index_for_host(&self, server_id: &str, cx: &App) -> Option<usize> {
         self.tabs
             .iter()
             .position(|session| session.read(cx).server_id == server_id)
@@ -1218,7 +1218,12 @@ impl AppView {
     }
 
     /// Open a terminal for a host whose primary view is the file browser.
-    fn open_terminal_by_id(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_terminal_by_id(
+        &mut self,
+        id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let entry = self
             .vault_state
             .read(cx)
@@ -1393,7 +1398,7 @@ impl AppView {
         cx.notify();
     }
 
-    fn change_active_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
+    pub(crate) fn change_active_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
         self.active_tab = idx;
         // A host rename or a closed background session refreshes this list
         // without taking the local terminal off the screen.
@@ -2243,7 +2248,7 @@ impl AppView {
         }
     }
 
-    fn close_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
+    pub(crate) fn close_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
         if idx >= self.tabs.len() {
             return;
         }

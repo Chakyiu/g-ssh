@@ -2041,6 +2041,11 @@ impl ServerSession {
             .map(|terminal| terminal.read(cx).shell.clone())
     }
 
+    /// True when this session has given up connecting and has no shell.
+    pub(crate) fn agent_connect_failed(&self) -> bool {
+        self.connect_failure.is_some() && self.terminals.is_empty()
+    }
+
     /// Record what the SSH thread reports about one forward. The state is
     /// always complete, so a missed event heals on the next one.
     /// A forward row's state changed, or the list did. The panel is drawn from
@@ -2294,6 +2299,8 @@ impl ServerSession {
     }
 
     pub fn cleanup_before_close(&mut self, cx: &mut Context<Self>) {
+        self.server_panel
+            .update(cx, |panel, cx| panel.save_agent_chats(cx));
         if let Some(browser) = &self.browser {
             let preserved = browser.update(cx, |b, _| b.cleanup_on_disconnect());
             if preserved.count > 0 {

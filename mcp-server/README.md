@@ -1,8 +1,9 @@
 # mcp-server
 
 Private spike: a stdio MCP server on the `gssh` core crate (not the GUI).
-It lists saved hosts, runs one remote command, and opens or closes a local
-port forward. Release archives do not include this binary.
+It lists saved hosts, runs one remote command, manages interactive
+terminals across connections, and opens or closes a local port forward.
+Release archives do not include this binary.
 
 ## Build
 
@@ -72,8 +73,15 @@ Example client config (path and password stay on this machine):
 | `ssh_exec` | One command via `open_exec_captured` on the host's saved route (`route_for`, jump hosts included). Returns stdout, stderr, and the remote exit code. A non-zero exit is still a successful tool call (`isError` is false); the code is in the JSON body. `exit_code` is null only when the server sends no `exit-status` (for example a signal). |
 | `start_forward` | One local `-L` forward. Bind address defaults to `127.0.0.1` and must be loopback. |
 | `stop_forward` | Stops a forward by the `forward_id` from `start_forward`. |
+| `list_sessions` | Open connections and their terminals, including the current selection and dead sessions. |
+| `open_connection` | Connect to a saved host and open a terminal. Reuses a live connection. |
+| `open_terminal` | Open another terminal on a connection. |
+| `switch_session` | Select the connection and terminal later `terminal_run` calls use. |
+| `close_terminal` | Close one terminal. The connection stays open. |
+| `close_connection` | Close a connection and its terminals. |
+| `terminal_run` | Type one command into a live terminal and return what it prints. A dead terminal is reported; work is not moved to another terminal. |
 
-There is no interactive shell tool, no SFTP tool, and no `-R` or `-D` forward.
+There is no SFTP tool, and no `-R` or `-D` forward.
 
 ## Host keys and prompts
 
@@ -103,4 +111,6 @@ limit to 0, and on Linux it also marks the process not dumpable.
 
 SFTP, remote and dynamic forwards, a full jump/proxy matrix beyond what
 the saved host already stores, RDP/VNC, sync, and the GUI agent's
-command allow-list. `ssh_exec` runs the command you pass.
+command allow-list. `ssh_exec` runs the command you pass. Interactive
+work uses `terminal_run` on a terminal opened with `open_connection` or
+`open_terminal`.

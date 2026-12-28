@@ -47,6 +47,11 @@ use super::agent_store::{
 };
 use super::{ServerPanel, ServerPanelEvent};
 use crate::theme;
+use crate::ui::agent_sessions::{
+    self, arg_str, is_session_tool, session_tool_label, session_tool_needs_approval, AgentTarget,
+    CLOSE_CONNECTION, CLOSE_TERMINAL, LIST_SESSIONS, OPEN_CONNECTION, OPEN_TERMINAL,
+    SWITCH_SESSION,
+};
 use crate::ui::menu::AnchoredToTrigger;
 use gssh::ssh::shell::ShellHandle;
 
@@ -69,9 +74,11 @@ const MAX_OTHER_CHARS: usize = 2_000;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) const SYSTEM_PROMPT: &str = "\
-You are the assistant in g-ssh, beside one open SSH session. The user is asking about that remote host.
+You are the assistant in g-ssh. The user is asking about open terminals and connections, starting with the session beside this chat.
 
-You may request a shell command with the run_command tool. Request one command at a time. The user sees the exact command and it is typed into their terminal only if they allow it. You then see what that terminal printed. Never say that a command ran unless its output is in the conversation.
+You may request a shell command with the run_command tool. Request one command at a time. The user sees the exact command and it is typed into the selected terminal only if they allow it. You then see what that terminal printed. Never say that a command ran unless its output is in the conversation.
+
+You can work across open connections and terminals. Call list_sessions to see them. open_connection opens a saved host. open_terminal opens another shell on a connection. switch_session chooses where later run_command calls go. close_terminal and close_connection shut one down. If a terminal or connection is stale or dead, the tool says so and lists what is still live. Do not assume a command ran on a different terminal than the one named in the result.
 
 When you need the user to choose, call the ask_question tool with the question and the options. The user sees those options and an Other field, and picks one. Ask one question at a time. Do not ask them to type the choice in the chat.
 
@@ -91,9 +98,11 @@ Put a short reason on the previous line, starting with \"Reason: \".";
 
 /// The same rules as [`SYSTEM_PROMPT`], for the terminal on this computer.
 pub(crate) const LOCAL_SYSTEM_PROMPT: &str = "\
-You are the assistant in g-ssh, beside a terminal on this computer.
+You are the assistant in g-ssh, beside a terminal on this computer. You can also reach other open connections.
 
-You may request a shell command with the run_command tool. Request one command at a time. The user sees the exact command and it is typed into their terminal only if they allow it. You then see what that terminal printed. Never say that a command ran unless its output is in the conversation.
+You may request a shell command with the run_command tool. Request one command at a time. The user sees the exact command and it is typed into the selected terminal only if they allow it. You then see what that terminal printed. Never say that a command ran unless its output is in the conversation.
+
+You can work across open connections and terminals. Call list_sessions to see them. open_connection opens a saved host. open_terminal opens another shell on a connection. switch_session chooses where later run_command calls go. close_terminal and close_connection shut one down. If a terminal or connection is stale or dead, the tool says so and lists what is still live. Do not assume a command ran on a different terminal than the one named in the result.
 
 When you need the user to choose, call the ask_question tool with the question and the options. The user sees those options and an Other field, and picks one. Ask one question at a time. Do not ask them to type the choice in the chat.
 
@@ -663,10 +672,12 @@ struct ModelReply {
 }
 
 fn request_json(model: &str, system_prompt: &str, transcript: &[ApiTurn]) -> Value {
+    let mut tools = vec![tool_schema(), question_schema()];
+    tools.extend(agent_sessions::tool_schemas());
     json!({
         "model": model,
         "messages": messages_json(system_prompt, transcript),
-        "tools": [tool_schema(), question_schema()],
+        "tools": tools,
         "tool_choice": "auto",
     })
 }
@@ -739,7 +750,7 @@ fn tool_schema() -> Value {
         "type": "function",
         "function": {
             "name": RUN_COMMAND,
-            "description": "Ask to type one shell command into the user's open terminal, or to send one key such as Ctrl+C to the program there. The user must allow it. You are shown what the terminal prints.",
+            "description": "Ask to type one shell command into the selected terminal, or to send one key such as Ctrl+C to the program there. The user must allow it. You are shown what the terminal prints.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -750,6 +761,14 @@ fn tool_schema() -> Value {
                     "reason": {
                         "type": "string",
                         "description": "One sentence on why this command is needed."
+                    },
+                    "connection": {
+                        "type": "string",
+                        "description": "Connection id from list_sessions. Defaults to the selected connection."
+                    },
+                    "terminal": {
+                        "type": "string",
+                        "description": "Terminal id from list_sessions. Defaults to the selected terminal."
                     }
                 },
                 "required": ["command"]
@@ -847,7 +866,10 @@ fn parsed_call(ix: usize, call: &IncomingCall) -> ParsedCall {
             name.to_string()
         }
     };
-    let (arguments, command, reason) = split_arguments(&call.function.arguments);
+    let (arguments, mut command, reason) = split_arguments(&call.function.arguments);
+    if command.is_none() && is_session_tool(&name) {
+        command = session_tool_label(&name, &arguments).ok();
+    }
     let question = (name == ASK_QUESTION)
         .then(|| serde_json::from_str::<Value>(&arguments).ok())
         .flatten()
@@ -1744,6 +1766,8 @@ enum PendingStep {
     Ask {
         command: String,
     },
+    /// list_sessions and switch_session run without a prompt.
+    Auto,
     /// The question itself stays on the pending call.
     Question,
     Refuse(String),
@@ -1756,6 +1780,15 @@ fn pending_step(call: &PendingCall) -> PendingStep {
             None => {
                 PendingStep::Refuse("ask_question needs a question and at least one option.".into())
             }
+        };
+    }
+    if is_session_tool(&call.stored.name) {
+        return match session_tool_label(&call.stored.name, &call.stored.arguments) {
+            Ok(command) if session_tool_needs_approval(&call.stored.name) => {
+                PendingStep::Ask { command }
+            }
+            Ok(_) => PendingStep::Auto,
+            Err(reason) => PendingStep::Refuse(reason),
         };
     }
     match gate(&call.stored.name, call.command.as_deref()) {
@@ -2031,6 +2064,11 @@ struct PendingReply {
     fenced: bool,
 }
 
+struct SessionCall {
+    name: String,
+    arguments: String,
+}
+
 pub(super) struct AgentOpen {
     cite: Option<SelectionCite>,
 }
@@ -2069,6 +2107,8 @@ pub(super) struct Agent {
     queue_hold: bool,
     /// A wake-up is already waiting to send the next queued message.
     queue_kick: bool,
+    /// Connection and terminal later commands use. Saved with the chat.
+    target: AgentTarget,
     /// Unix milliseconds when the current model request started.
     wait_started_ms: Option<u64>,
     /// Characters of the reply written so far.
@@ -2142,6 +2182,7 @@ impl Agent {
             queue: Vec::new(),
             queue_hold: false,
             queue_kick: false,
+            target: AgentTarget::default(),
             wait_started_ms: None,
             wait_chars: 0,
             pace_clock: false,
@@ -2365,6 +2406,7 @@ impl ServerPanel {
         } else {
             None
         };
+        let target = agent.target.clone();
         let Some(agent) = &mut self.agent else {
             return;
         };
@@ -2385,6 +2427,8 @@ impl ServerPanel {
         chat.error = error;
         chat.live_reply = live_reply;
         chat.wait_started_ms = wait_started_ms;
+        chat.target_connection = target.connection;
+        chat.target_terminal = target.terminal;
     }
 
     fn chat_key(&self, cx: &App) -> Option<gssh::vault::AgentChatKey> {
@@ -2568,6 +2612,10 @@ impl ServerPanel {
         };
         let error = chat.error.clone();
         let rounds = chat.rounds;
+        let target = AgentTarget {
+            connection: chat.target_connection.clone(),
+            terminal: chat.target_terminal.clone(),
+        };
         let detached = agent.draft_detached;
         let Some(agent) = &mut self.agent else {
             return;
@@ -2581,6 +2629,7 @@ impl ServerPanel {
         agent.queue = queue;
         agent.error = error;
         agent.rounds = rounds;
+        agent.target = target;
         agent.live_reply = live_reply;
         agent.wait_started_ms = wait_started_ms;
         agent.wait_chars = wait_chars;
@@ -2769,13 +2818,14 @@ impl ServerPanel {
         if requires_key(&base) && api_key.is_empty() {
             return Err("Set the endpoint in Settings.".into());
         }
-        let system_prompt = if !settings.system_prompt.trim().is_empty() {
-            settings.system_prompt
-        } else if self.is_local() {
-            LOCAL_SYSTEM_PROMPT.to_string()
-        } else {
-            SYSTEM_PROMPT.to_string()
-        };
+        let system_prompt =
+            agent_sessions::with_session_prompt(&if !settings.system_prompt.trim().is_empty() {
+                settings.system_prompt
+            } else if self.is_local() {
+                LOCAL_SYSTEM_PROMPT.to_string()
+            } else {
+                SYSTEM_PROMPT.to_string()
+            });
         if let Some(agent) = &mut self.agent {
             agent.endpoint = Some(Endpoint {
                 url: completions_url(&base),
@@ -3263,8 +3313,18 @@ impl ServerPanel {
                     self.kick_queue(cx);
                     return;
                 }
+                Some(PendingStep::Auto) => {
+                    self.run_session_tool(cx);
+                    return;
+                }
                 Some(PendingStep::Ask { command }) => {
-                    if self.command_always_allowed(&command, cx) {
+                    let session_tool = self
+                        .agent
+                        .as_ref()
+                        .and_then(|agent| agent.pending.as_ref())
+                        .and_then(|pending| pending.calls.get(pending.at))
+                        .is_some_and(|call| is_session_tool(&call.stored.name));
+                    if !session_tool && self.command_always_allowed(&command, cx) {
                         self.run_allowed_command(true, cx);
                         return;
                     }
@@ -3309,7 +3369,7 @@ impl ServerPanel {
         {
             return;
         }
-        let command = {
+        let (command, session_tool) = {
             let Some(agent) = &self.agent else {
                 return;
             };
@@ -3319,19 +3379,29 @@ impl ServerPanel {
             let Some(call) = pending.calls.get(pending.at) else {
                 return;
             };
-            match gate(&call.stored.name, call.command.as_deref()) {
-                Gate::Ask { command } => command,
-                Gate::Refuse(_) => return,
+            if is_session_tool(&call.stored.name) {
+                match session_tool_label(&call.stored.name, &call.stored.arguments) {
+                    Ok(command) => (command, true),
+                    Err(_) => return,
+                }
+            } else {
+                match gate(&call.stored.name, call.command.as_deref()) {
+                    Gate::Ask { command } => (command, false),
+                    Gate::Refuse(_) => return,
+                }
             }
         };
-        let Some(shell) = self.active_shell(cx) else {
-            self.finish_current(
-                "The terminal is not open. The command was not typed.".into(),
-                Outcome::Failed("The terminal is not open.".into()),
-                cx,
-            );
-            self.advance(cx);
+        if session_tool {
+            self.run_session_tool(cx);
             return;
+        }
+        let shell = match self.command_shell(cx) {
+            Ok(shell) => shell,
+            Err(error) => {
+                self.finish_current(error.clone(), Outcome::Failed(error), cx);
+                self.advance(cx);
+                return;
+            }
         };
         if !self
             .agent
@@ -3359,6 +3429,238 @@ impl ServerPanel {
                 if panel.flight_alive(&flight_chat, token) {
                     panel.with_chat(&flight_chat, cx, |panel, cx| {
                         panel.on_command_finished(result, cx);
+                    });
+                }
+                panel.mark_flight_done(token);
+                panel.kick_queue(cx);
+            })
+            .ok();
+        });
+        if let Some(agent) = &mut self.agent {
+            agent.flights.push(Flight {
+                chat_id,
+                token,
+                done: false,
+                task,
+            });
+        }
+        cx.notify();
+    }
+
+    fn current_target(&self, cx: &App) -> AgentTarget {
+        let mut target = self
+            .agent
+            .as_ref()
+            .map(|agent| agent.target.clone())
+            .unwrap_or_default();
+        if target.connection.is_none() {
+            target.connection = Some(self.host_key(cx));
+        }
+        if let Some(call) = self
+            .agent
+            .as_ref()
+            .and_then(|agent| agent.pending.as_ref())
+            .and_then(|pending| pending.calls.get(pending.at))
+        {
+            if call.stored.name == RUN_COMMAND {
+                if let Some(connection) = arg_str(&call.stored.arguments, "connection") {
+                    target.connection = Some(connection);
+                }
+                if let Some(terminal) = arg_str(&call.stored.arguments, "terminal") {
+                    target.terminal = Some(terminal);
+                }
+            }
+        }
+        target
+    }
+
+    fn command_shell(&self, cx: &App) -> Result<ShellHandle, String> {
+        let fallback = self.active_shell(cx);
+        let target = self.current_target(cx);
+        if let Some(app) = agent_sessions::app_view(cx) {
+            return app.read(cx).agent_shell(&target, fallback, cx);
+        }
+        fallback.ok_or_else(|| "The terminal is not open. The command was not typed.".into())
+    }
+
+    fn run_session_tool(&mut self, cx: &mut Context<Self>) {
+        let Some(call) = self
+            .agent
+            .as_ref()
+            .and_then(|agent| agent.pending.as_ref())
+            .and_then(|pending| pending.calls.get(pending.at))
+            .map(|call| SessionCall {
+                name: call.stored.name.clone(),
+                arguments: call.stored.arguments.clone(),
+            })
+        else {
+            return;
+        };
+        let Some(app) = agent_sessions::app_view(cx) else {
+            let error = "The window is not ready to manage sessions.".to_string();
+            self.finish_current(error.clone(), Outcome::Failed(error), cx);
+            self.advance(cx);
+            return;
+        };
+        match call.name.as_str() {
+            LIST_SESSIONS => {
+                let target = self.current_target(cx);
+                let listing = app.read(cx).agent_list_sessions(&target, cx);
+                self.finish_current(listing.clone(), Outcome::Output(listing), cx);
+                self.advance(cx);
+            }
+            SWITCH_SESSION => {
+                let connection = arg_str(&call.arguments, "connection");
+                let terminal = arg_str(&call.arguments, "terminal");
+                match app.update(cx, |app, cx| {
+                    app.agent_switch(connection.as_deref(), terminal.as_deref(), cx)
+                }) {
+                    Ok(target) => {
+                        if let Some(agent) = &mut self.agent {
+                            agent.target = target.clone();
+                        }
+                        let listing = app.read(cx).agent_list_sessions(&target, cx);
+                        self.finish_current(listing.clone(), Outcome::Output(listing), cx);
+                    }
+                    Err(error) => {
+                        self.finish_current(error.clone(), Outcome::Failed(error), cx);
+                    }
+                }
+                self.persist_chats(cx);
+                self.advance(cx);
+            }
+            OPEN_CONNECTION | OPEN_TERMINAL => {
+                self.run_open_tool(app, call, cx);
+            }
+            CLOSE_TERMINAL => {
+                let connection = arg_str(&call.arguments, "connection");
+                let terminal = arg_str(&call.arguments, "terminal").unwrap_or_default();
+                match app.update(cx, |app, cx| {
+                    app.agent_close_terminal(connection.as_deref(), &terminal, cx)
+                }) {
+                    Ok(text) => self.finish_current(text.clone(), Outcome::Output(text), cx),
+                    Err(error) => self.finish_current(error.clone(), Outcome::Failed(error), cx),
+                }
+                self.advance(cx);
+            }
+            CLOSE_CONNECTION => {
+                let connection = arg_str(&call.arguments, "connection").unwrap_or_default();
+                self.persist_chats(cx);
+                match app.update(cx, |app, cx| app.agent_close_connection(&connection, cx)) {
+                    Ok(text) => self.finish_current(text.clone(), Outcome::Output(text), cx),
+                    Err(error) => self.finish_current(error.clone(), Outcome::Failed(error), cx),
+                }
+                self.advance(cx);
+            }
+            other => {
+                let error = format!("This app does not run the tool {other}.");
+                self.finish_current(error.clone(), Outcome::Failed(error), cx);
+                self.advance(cx);
+            }
+        }
+    }
+
+    fn run_open_tool(
+        &mut self,
+        app: gpui::Entity<crate::ui::app::AppView>,
+        call: SessionCall,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .agent
+            .as_ref()
+            .is_some_and(|agent| agent.phase == Phase::Running)
+        {
+            return;
+        }
+        let Some(chat_id) = self.active_chat_id() else {
+            return;
+        };
+        let flight_chat = chat_id.clone();
+        self.sweep_done_flights();
+        let token = {
+            let agent = self.agent.as_mut().unwrap();
+            agent.next_token = agent.next_token.wrapping_add(1);
+            agent.phase = Phase::Running;
+            agent.next_token
+        };
+        let target = self.current_target(cx);
+        let task = cx.spawn(async move |this, cx| {
+            let result = async {
+                if call.name == OPEN_CONNECTION {
+                    let host = arg_str(&call.arguments, "host")
+                        .ok_or_else(|| "open_connection needs a host.".to_string())?;
+                    let id =
+                        app.update(cx, |app, cx| app.agent_begin_open_connection(&host, cx))?;
+                    if id != agent_sessions::LOCAL_CONNECTION {
+                        let uuid = uuid::Uuid::parse_str(&id)
+                            .map_err(|_| format!("Bad connection id {id}."))?;
+                        let window_handle = app.update(cx, |app, _| app.window_handle);
+                        cx.update_window(window_handle, |_, window, cx| {
+                            app.update(cx, |app, cx| {
+                                app.agent_open_connection_now(uuid, window, cx);
+                            });
+                        })
+                        .map_err(|_| "The window is not ready to open a connection.".to_string())?;
+                    }
+                    for _ in 0..450 {
+                        match app.update(cx, |app, cx| app.agent_connection_ready(&id, cx)) {
+                            Ok(true) => {
+                                let switched = app
+                                    .update(cx, |app, cx| app.agent_switch(Some(&id), None, cx))?;
+                                let listing = app
+                                    .update(cx, |app, cx| app.agent_list_sessions(&switched, cx));
+                                return Ok((switched, listing));
+                            }
+                            Ok(false) => {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_millis(200))
+                                    .await;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    Err(format!("Timed out opening connection {id}."))
+                } else {
+                    let connection = arg_str(&call.arguments, "connection")
+                        .or(target.connection.clone())
+                        .ok_or_else(|| "open_terminal needs a connection.".to_string())?;
+                    let before =
+                        app.update(cx, |app, cx| app.agent_begin_open_terminal(&connection, cx))?;
+                    for _ in 0..150 {
+                        if let Some(terminal) = app.update(cx, |app, cx| {
+                            app.agent_terminal_opened(&connection, before, cx)
+                        }) {
+                            let switched = app.update(cx, |app, cx| {
+                                app.agent_switch(Some(&connection), Some(&terminal), cx)
+                            })?;
+                            let listing =
+                                app.update(cx, |app, cx| app.agent_list_sessions(&switched, cx));
+                            return Ok((switched, listing));
+                        }
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(200))
+                            .await;
+                    }
+                    Err(format!("Timed out opening a terminal on {connection}."))
+                }
+            }
+            .await;
+            this.update(cx, |panel, cx| {
+                if panel.flight_alive(&flight_chat, token) {
+                    panel.with_chat(&flight_chat, cx, |panel, cx| {
+                        match result {
+                            Ok((target, listing)) => {
+                                if let Some(agent) = &mut panel.agent {
+                                    agent.target = target;
+                                }
+                                panel.finish_current(listing.clone(), Outcome::Output(listing), cx);
+                            }
+                            Err(error) => {
+                                panel.finish_current(error.clone(), Outcome::Failed(error), cx);
+                            }
+                        }
+                        panel.advance(cx);
                     });
                 }
                 panel.mark_flight_done(token);
@@ -6085,6 +6387,34 @@ mod tests {
     }
 
     #[test]
+    fn a_session_tool_is_not_gated_as_a_shell_command() {
+        let call = PendingCall {
+            stored: StoredCall {
+                id: "s1".into(),
+                name: LIST_SESSIONS.into(),
+                arguments: "{}".into(),
+            },
+            command: Some("List open connections and terminals".into()),
+            reason: String::new(),
+            question: None,
+            result: None,
+        };
+        assert!(matches!(pending_step(&call), PendingStep::Auto));
+        let open = PendingCall {
+            stored: StoredCall {
+                id: "s2".into(),
+                name: OPEN_CONNECTION.into(),
+                arguments: r#"{"host":"case-ai"}"#.into(),
+            },
+            command: Some("Open connection case-ai".into()),
+            reason: String::new(),
+            question: None,
+            result: None,
+        };
+        assert!(matches!(pending_step(&open), PendingStep::Ask { .. }));
+    }
+
+    #[test]
     fn an_unknown_tool_is_not_a_command() {
         let body = r#"{"choices":[{"message":{"content":"","tool_calls":[{"id":"c1","function":{"name":"write_file","arguments":"{\"command\":\"rm -rf /\"}"}}]}}]}"#;
         let reply = parse_completion(200, body).unwrap();
@@ -6135,7 +6465,9 @@ mod tests {
         assert_eq!(body["messages"][1]["content"], "how full is the disk?");
         assert_eq!(body["tools"][0]["function"]["name"], RUN_COMMAND);
         assert_eq!(body["tools"][1]["function"]["name"], ASK_QUESTION);
+        assert_eq!(body["tools"][2]["function"]["name"], LIST_SESSIONS);
         assert!(text.contains(ASK_QUESTION));
+        assert!(text.contains(LIST_SESSIONS));
         assert!(text.contains("Other"));
     }
 

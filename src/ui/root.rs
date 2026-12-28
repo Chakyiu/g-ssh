@@ -76,6 +76,7 @@ impl RootView {
         let unlock_view = cx.new(|cx| UnlockView::new(vault_state.clone(), window, cx));
         let phrase_view = cx.new(|cx| PhraseView::new(vault_state.clone(), window, cx));
         let app_view = cx.new(|cx| AppView::new(vault_state.clone(), window, cx));
+        crate::ui::agent_sessions::install(app_view.clone(), cx);
 
         // Focus the field of whichever lock screen actually shows at startup, so
         // the user can type their password without clicking first. Done here (not

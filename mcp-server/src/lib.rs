@@ -4,5 +4,6 @@
 mod hosts;
 mod policy;
 mod session;
+mod term;
 
 pub use session::App;
