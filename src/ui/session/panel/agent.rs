@@ -2439,7 +2439,10 @@ impl ServerPanel {
     }
 
     pub(super) fn persist_chats(&mut self, cx: &App) {
-        let host = self.host_key(cx);
+        self.save_agent_chats(self.host_key(cx), cx);
+    }
+
+    pub(crate) fn save_agent_chats(&mut self, host: String, cx: &App) {
         self.sync_active(cx);
         let Some(book) = self.agent.as_ref().map(|agent| agent.book.clone()) else {
             self.chats_need_seal = false;

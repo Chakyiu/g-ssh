@@ -2299,8 +2299,11 @@ impl ServerSession {
     }
 
     pub fn cleanup_before_close(&mut self, cx: &mut Context<Self>) {
-        self.server_panel
-            .update(cx, |panel, cx| panel.save_agent_chats(cx));
+        // The panel may be closing its own connection. Wait for its update to
+        // finish and keep the host ID since the session may be gone by then.
+        let panel = self.server_panel.clone();
+        let host = self.server_id.clone();
+        cx.defer(move |cx| panel.update(cx, |panel, cx| panel.save_agent_chats(host, cx)));
         if let Some(browser) = &self.browser {
             let preserved = browser.update(cx, |b, _| b.cleanup_on_disconnect());
             if preserved.count > 0 {
