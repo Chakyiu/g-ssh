@@ -189,6 +189,8 @@ pub enum ServerSessionEvent {
     /// Bring this connection's SFTP tab forward. The browser has already been
     /// pointed at the folder to show.
     ShowSftp,
+    /// Bring this connection's terminal tab forward.
+    ShowTerminal,
     /// A transfer ended. AppView turns this into a system notification when the
     /// user is looking at another app.
     TransferFinished {
@@ -2898,6 +2900,7 @@ impl ServerSession {
                 // The snippet runs in the shell, so that tab comes forward.
                 self.is_sftp_hidden = true;
                 self.is_terminal_focus_pending = true;
+                cx.emit(ServerSessionEvent::ShowTerminal);
                 cx.emit(ServerSessionEvent::RunSnippet(*id));
                 cx.notify();
             }
@@ -2966,8 +2969,7 @@ impl ServerSession {
 
 impl ServerSession {
     /// Bring the terminal or the file panes to the front. The workspace calls
-    /// this when a host is opened "as SFTP" or "as terminal"; from then on the
-    /// session's own chip strip owns the choice.
+    /// this when a numbered shell tab or the SFTP tab comes forward.
     pub fn show_face(&mut self, kind: crate::ui::workspace::WorkKind, cx: &mut Context<Self>) {
         let want_files = matches!(kind, crate::ui::workspace::WorkKind::Sftp);
         // A host with no shell keeps its files in front: the other face would
@@ -3000,17 +3002,32 @@ impl ServerSession {
         self.browser.is_some()
     }
 
-    /// The session body: the file panes when the SFTP chip is the one showing,
-    /// else the terminal grid.
+    /// The session body: the file panes on the SFTP tab, else the terminal grid.
     pub(crate) fn render_surface(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let show_files = !self.is_sftp_hidden;
+        self.render_surface_for(None, window, cx)
+    }
+
+    /// Draw one face of this connection. `None` follows whichever face is in
+    /// front; a workspace tab passes its own kind so a split can show files
+    /// beside a shell of the same connection.
+    pub(crate) fn render_surface_for(
+        &mut self,
+        face: Option<crate::ui::workspace::WorkKind>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let show_files = match face {
+            Some(crate::ui::workspace::WorkKind::Sftp) => true,
+            Some(crate::ui::workspace::WorkKind::Terminal) => false,
+            None => !self.is_sftp_hidden,
+        };
         self.ensure_auth_prompt_inputs(window, cx);
         self.ensure_password_input(window, cx);
-        if !show_files {
+        if !show_files && self.is_sftp_hidden {
             self.focus_terminal_if_pending(window, cx);
         }
         // The drag flag is set when the gesture starts and cleared on drop.
@@ -3029,11 +3046,11 @@ impl ServerSession {
         let has_files = self.browser.is_some();
         let has_desktop = self.desktop.is_some();
         let content: AnyElement = if has_terminal || has_files || has_desktop {
-            // One fills the session: the SFTP tab, or the terminal. The strip
-            // above switches between them. Cached so terminal output, which
-            // redraws the session many times a second, leaves the file panes
-            // alone while they are the ones on screen. Telnet has no files,
-            // and an SFTP-only server may have no shell.
+            // One fills the session: the SFTP tab, or the terminal. The
+            // workspace row switches between them. Cached so terminal output,
+            // which redraws the session many times a second, leaves the file
+            // panes alone while they are the ones on screen. Telnet has no
+            // files, and an SFTP-only server may have no shell.
             let body = if show_files && has_files {
                 let browser = self.browser.clone().expect("has files");
                 v_flex()

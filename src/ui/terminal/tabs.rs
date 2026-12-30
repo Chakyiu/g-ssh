@@ -2,8 +2,8 @@
 //! no second login. The numbered tabs live on the workspace row. A right-click
 //! opens SFTP in that shell's folder, or renames the tab, or colours it.
 //! Dropping a tab on an edge splits that cell, so the grid can grow to four,
-//! five, or more. SFTP opens from the host list, the sidebar, the palette, or
-//! a terminal tab menu.
+//! five, or more. Add SFTP tab on the host menu, the palette, or a terminal
+//! tab menu puts the files on that same row.
 //!
 //! The methods belong to `ServerSession`. They live here so that the session
 //! module stays about the connection lifecycle.
@@ -86,6 +86,11 @@ pub(crate) fn tab_label(connection: &str, index: usize, title: Option<&str>) -> 
 /// Local shells use the same numbering, under the name Local.
 pub(crate) fn local_tab_label(index: usize, title: Option<&str>) -> String {
     tab_label("Local", index, title)
+}
+
+/// The SFTP tab sits on the same row as the numbered shells.
+pub(crate) fn sftp_tab_label(connection: &str) -> String {
+    format!("{connection} SFTP")
 }
 
 /// Closing the last remaining shell of a connection closes the connection.
@@ -584,6 +589,7 @@ impl ServerSession {
                     // had the keys. Leave SFTP: the new shell is the one to see.
                     session.is_sftp_hidden = true;
                     session.is_terminal_focus_pending = true;
+                    cx.emit(ServerSessionEvent::ShowTerminal);
                     tracing::info!(
                         host = %session.conn_info.display_name(),
                         count = session.terminals.len(),
@@ -936,10 +942,6 @@ impl ServerSession {
 
     pub(crate) fn placeholder_tab_label(&self) -> String {
         tab_label(self.conn_info.display_name(), 0, None)
-    }
-
-    pub(crate) fn can_add_shell(&self) -> bool {
-        self.can_open_terminal()
     }
 
     pub(crate) fn request_tab_menu(
@@ -1323,28 +1325,6 @@ impl ServerSession {
         }
     }
 
-    /// Show the file panes, or the terminal if they are already in front. The
-    /// keys follow the face, so the terminal is ready to type in when it
-    /// comes back.
-    pub(crate) fn toggle_files_face(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_sftp_hidden {
-            if self.browser.is_none() {
-                return;
-            }
-            self.is_sftp_hidden = false;
-            self.browser
-                .clone()
-                .map(|browser| browser.update(cx, |browser, cx| browser.focus_files(window, cx)));
-        } else {
-            self.is_sftp_hidden = true;
-            self.is_terminal_focus_pending = true;
-            if let Some(terminal) = self.active_terminal() {
-                window.focus(&terminal.read(cx).focus_handle(cx), cx);
-            }
-        }
-        cx.notify();
-    }
-
     /// The right-click menu, painted over the terminal rather than inside the
     /// scrolling strip, which would clip it.
     pub(crate) fn render_terminal_tab_menu(&self, cx: &Context<Self>) -> Option<AnyElement> {
@@ -1725,6 +1705,7 @@ mod tests {
         assert_eq!(tab_label("mac@mac", 2, None), "mac@mac - 3");
         assert_eq!(local_tab_label(0, None), "Local - 1");
         assert_eq!(local_tab_label(1, None), "Local - 2");
+        assert_eq!(sftp_tab_label("mac@mac"), "mac@mac SFTP");
     }
 
     #[test]

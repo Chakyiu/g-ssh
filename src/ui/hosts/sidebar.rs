@@ -80,7 +80,8 @@ struct DraggedHost {
 pub enum SidebarEvent {
     OpenServer(Uuid),
     OpenSftp(Uuid),
-    /// A terminal for a host whose click opens files.
+    /// A numbered shell on this host. A host that is already open gets the
+    /// next shell on the same connection.
     OpenTerminal(Uuid),
     CloseServer(Uuid),
     AddServerRequested,
@@ -1703,10 +1704,10 @@ impl Sidebar {
             items.push(
                 ContextMenuItem::new(
                     "host-menu-terminal",
-                    "Open terminal",
+                    "Add terminal",
                     cx.listener(move |this, _, _, cx| {
                         this.host_menu = None;
-                        cx.emit(SidebarEvent::OpenServer(entry_id));
+                        cx.emit(SidebarEvent::OpenTerminal(entry_id));
                         cx.notify();
                     }),
                 )
@@ -1716,10 +1717,10 @@ impl Sidebar {
             items.push(
                 ContextMenuItem::new(
                     "host-menu-sftp",
-                    "Open SFTP",
+                    "Add SFTP tab",
                     cx.listener(move |this, _, _, cx| {
                         this.host_menu = None;
-                        cx.emit(SidebarEvent::OpenServer(entry_id));
+                        cx.emit(SidebarEvent::OpenSftp(entry_id));
                         cx.notify();
                     }),
                 )
@@ -1728,7 +1729,7 @@ impl Sidebar {
             items.push(
                 ContextMenuItem::new(
                     "host-menu-terminal",
-                    "Open terminal",
+                    "Add terminal",
                     cx.listener(move |this, _, _, cx| {
                         this.host_menu = None;
                         cx.emit(SidebarEvent::OpenTerminal(entry_id));
@@ -1742,7 +1743,7 @@ impl Sidebar {
             items.push(
                 ContextMenuItem::new(
                     "host-menu-sftp",
-                    "Open SFTP",
+                    "Add SFTP tab",
                     cx.listener(move |this, _, _, cx| {
                         this.host_menu = None;
                         cx.emit(SidebarEvent::OpenSftp(entry_id));

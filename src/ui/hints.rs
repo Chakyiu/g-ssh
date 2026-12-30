@@ -28,11 +28,6 @@ pub const SERVER_PANEL: &str = if cfg!(target_os = "macos") {
 } else {
     "\u{21E7}I"
 };
-pub const NEW_TERMINAL: &str = if cfg!(target_os = "macos") {
-    "\u{21E7}T"
-} else {
-    "\u{21E7}N"
-};
 
 /// Whether the hints are on screen right now.
 #[derive(Default)]

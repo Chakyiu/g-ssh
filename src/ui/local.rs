@@ -173,10 +173,6 @@ impl LocalTerminal {
         self.open_tab_menu(index, position, cx);
     }
 
-    pub(crate) fn can_add_shell(&self) -> bool {
-        self.shells.len() < MAX_SHELLS
-    }
-
     fn toggle_agent(&mut self, cx: &mut Context<Self>) {
         let showing = self.panel_shown && self.panel.read(cx).shows_agent();
         if showing {

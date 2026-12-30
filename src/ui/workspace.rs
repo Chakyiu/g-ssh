@@ -1,8 +1,9 @@
 //! One row of numbered shell tabs for open connections and the local shell.
-//! A connection's first shell is "{connection} - 1". A middle-click closes
-//! that shell, or the connection when it is the last shell. Dropping a tab
-//! on another tab reorders the strip. Dropping it on an edge splits that
-//! cell, so two different connections can sit side by side.
+//! A connection's first shell is "{connection} - 1". SFTP is a tab on that
+//! same row. A middle-click closes that shell, or the connection when it is
+//! the last shell. Dropping a tab on another tab reorders the strip. Dropping
+//! it on an edge splits that cell, so two different connections can sit side
+//! by side.
 
 use crate::ui::scale::px;
 use gpui::prelude::*;
@@ -15,16 +16,15 @@ use gpui_component::{
     h_flex,
     resizable::{h_resizable, resizable_panel, v_resizable, ResizableState},
     tooltip::Tooltip,
-    v_flex, ActiveTheme as _, Icon, IconName, StyledExt as _,
+    v_flex, ActiveTheme as _, Icon, StyledExt as _,
 };
 
 use crate::theme;
-use crate::ui::hints;
 use crate::ui::local::LocalTerminal;
 use crate::ui::session::{DockEdge, LayoutNode, ServerSession, TermPane};
 use crate::ui::terminal::tabs::{
     bounds_contain, close_last_shell_closes_connection, collapse_layout, dock_edge_at, first_pane,
-    layout_contains, replace_leaf, tab_insert_index, tab_insert_mark, NEW_TERMINAL_SHORTCUT,
+    layout_contains, replace_leaf, sftp_tab_label, tab_insert_index, tab_insert_mark,
 };
 use crate::ui::terminal::view::TabColor;
 
@@ -75,18 +75,29 @@ impl WorkDoc {
     fn is_local(&self) -> bool {
         matches!(self.body, WorkBody::Local(_))
     }
+
+    fn kind(&self) -> Option<WorkKind> {
+        match &self.body {
+            WorkBody::Session { kind, .. } => Some(*kind),
+            WorkBody::Local(_) => None,
+        }
+    }
+
+    fn is_sftp(&self) -> bool {
+        self.kind() == Some(WorkKind::Sftp)
+    }
 }
 
-/// Draws one connection. Which of its faces shows, the terminal or the file
-/// browser, is the session's own business: its chip strip switches them.
+/// Draws one face of a connection: the terminal, or the file browser.
 struct SurfaceView {
     session: Entity<ServerSession>,
+    kind: WorkKind,
 }
 
 impl SurfaceView {
-    fn new(session: Entity<ServerSession>, cx: &mut Context<Self>) -> Self {
+    fn new(session: Entity<ServerSession>, kind: WorkKind, cx: &mut Context<Self>) -> Self {
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
-        Self { session }
+        Self { session, kind }
     }
 
     /// Follow a connection that was replaced in the same tab.
@@ -99,8 +110,10 @@ impl SurfaceView {
 
 impl Render for SurfaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.session
-            .update(cx, |session, cx| session.render_surface(window, cx))
+        let kind = self.kind;
+        self.session.update(cx, |session, cx| {
+            session.render_surface_for(Some(kind), window, cx)
+        })
     }
 }
 
@@ -156,14 +169,26 @@ impl Workspace {
             .is_some_and(|doc| doc.is_local())
     }
 
+    /// The SFTP tab of a connection is the one in front.
+    pub(crate) fn focused_is_sftp(&self) -> bool {
+        self.shown(self.current_pane())
+            .and_then(|ix| self.docs.get(ix))
+            .is_some_and(|doc| doc.is_sftp())
+    }
+
+    /// This connection already has a tab of `kind`.
+    pub(crate) fn has_session_kind(&self, session: &Entity<ServerSession>, kind: WorkKind) -> bool {
+        self.find_doc_kind(session, kind).is_some()
+    }
+
     pub(crate) fn show_hosts(&mut self, cx: &mut Context<Self>) {
         self.show_hosts = true;
         cx.notify();
     }
 
-    /// Add a tab for this connection. A second request for one already open
-    /// comes forward instead of making a copy; `kind` then only picks which
-    /// face of that connection is in front, terminal or files.
+    /// Add a tab for this connection. Terminal and SFTP are separate tabs on
+    /// the same row and share the one SSH connection. A second request for a
+    /// kind that is already open brings that tab forward.
     pub(crate) fn open_doc(
         &mut self,
         session: Entity<ServerSession>,
@@ -171,13 +196,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.show_hosts = false;
-        if let Some(ix) = self.find_doc(&session) {
-            // One tab per connection: SFTP is a chip inside it, not a tab.
-            session.update(cx, |session, cx| session.show_face(kind, cx));
+        if let Some(ix) = self.find_doc_kind(&session, kind) {
             self.activate_doc(ix, cx);
             return;
         }
-        let surface = cx.new(|cx| SurfaceView::new(session.clone(), cx));
+        let surface = cx.new(|cx| SurfaceView::new(session.clone(), kind, cx));
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
         let ix = self.docs.len();
         self.docs.push(WorkDoc {
@@ -187,13 +210,13 @@ impl Workspace {
                 surface,
             },
         });
-        session.update(cx, |session, cx| session.show_face(kind, cx));
         let pane = self.current_pane();
         if let Some(slot) = self.panes.get_mut(pane) {
             slot.tabs.push(ix);
             slot.active = ix;
         }
         self.focused_pane = pane;
+        self.show_doc_face(ix, cx);
         self.emit_activated(ix, cx);
         cx.notify();
     }
@@ -314,10 +337,10 @@ impl Workspace {
         }
     }
 
-    fn find_doc(&self, session: &Entity<ServerSession>) -> Option<usize> {
+    fn find_doc_kind(&self, session: &Entity<ServerSession>, kind: WorkKind) -> Option<usize> {
         self.docs
             .iter()
-            .position(|doc| doc.session() == Some(session))
+            .position(|doc| doc.session() == Some(session) && doc.kind() == Some(kind))
     }
 
     fn current_pane(&self) -> usize {
@@ -350,8 +373,21 @@ impl Workspace {
         }
         self.focused_pane = pane;
         self.show_hosts = false;
+        self.show_doc_face(ix, cx);
         self.emit_activated(ix, cx);
         cx.notify();
+    }
+
+    fn show_doc_face(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(doc) = self.docs.get(ix) else {
+            return;
+        };
+        let WorkBody::Session { session, kind, .. } = &doc.body else {
+            return;
+        };
+        let session = session.clone();
+        let kind = *kind;
+        session.update(cx, |session, cx| session.show_face(kind, cx));
     }
 
     fn emit_activated(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -398,6 +434,9 @@ impl Workspace {
             if closing_local {
                 self.emit_front(cx);
             }
+        }
+        if let Some(front) = self.shown(self.current_pane()) {
+            self.show_doc_face(front, cx);
         }
         cx.notify();
     }
@@ -602,6 +641,7 @@ struct DraggedDoc {
 struct StripTab {
     doc: usize,
     shell: usize,
+    sftp: bool,
 }
 
 struct DocGhost {
@@ -633,9 +673,21 @@ impl Workspace {
             .unwrap_or_default();
         let mut tabs = Vec::new();
         for doc in docs {
+            if self.docs.get(doc).is_some_and(WorkDoc::is_sftp) {
+                tabs.push(StripTab {
+                    doc,
+                    shell: 0,
+                    sftp: true,
+                });
+                continue;
+            }
             let shells = self.shell_count(doc, cx).max(1);
             for shell in 0..shells {
-                tabs.push(StripTab { doc, shell });
+                tabs.push(StripTab {
+                    doc,
+                    shell,
+                    sftp: false,
+                });
             }
         }
         tabs
@@ -652,6 +704,9 @@ impl Workspace {
     fn strip_tab_active(&self, pane: usize, tab: StripTab, cx: &App) -> bool {
         if self.shown(pane) != Some(tab.doc) {
             return false;
+        }
+        if tab.sftp {
+            return true;
         }
         match self.docs.get(tab.doc).map(|doc| &doc.body) {
             Some(WorkBody::Local(local)) => local.read(cx).active_index() == tab.shell,
@@ -680,7 +735,6 @@ impl Workspace {
             let active = self.strip_tab_active(pane, tab, cx);
             strip = strip.child(self.render_tab(tab, pane, active, tab_count, cx));
         }
-        strip = strip.child(self.render_add_shell(pane, cx));
         if tab_count >= 2 || self.docs.len() >= 2 {
             strip = strip
                 .on_drag_move(
@@ -708,66 +762,11 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn render_add_shell(&self, pane: usize, cx: &mut Context<Self>) -> AnyElement {
-        let Some(ix) = self.shown(pane) else {
-            return div().into_any_element();
-        };
-        let Some(doc) = self.docs.get(ix) else {
-            return div().into_any_element();
-        };
-        let can_add = match &doc.body {
-            WorkBody::Local(local) => local.read(cx).can_add_shell(),
-            WorkBody::Session { session, .. } => session.read(cx).can_add_shell(),
-        };
-        if !can_add {
-            return div().into_any_element();
-        }
-        let show_hint = hints::is_shown(cx);
-        h_flex()
-            .id(("work-add-shell", pane))
-            .h(px(26.))
-            .px(px(6.))
-            .items_center()
-            .rounded(px(6.))
-            .cursor_pointer()
-            .text_color(cx.theme().muted_foreground)
-            .hover(|s| s.bg(theme::field()))
-            .when(show_hint, |el| el.child(hints::badge(hints::NEW_TERMINAL)))
-            .when(!show_hint, |el| {
-                el.child(Icon::new(IconName::Plus).size(px(12.)))
-            })
-            .tooltip(|window, cx| {
-                Tooltip::new(format!("New terminal ({NEW_TERMINAL_SHORTCUT})")).build(window, cx)
-            })
-            .on_click(cx.listener(move |this, _, _, cx| this.open_extra_shell(ix, cx)))
-            .into_any_element()
-    }
-
-    fn open_extra_shell(&mut self, doc: usize, cx: &mut Context<Self>) {
-        let Some(body) = self.docs.get(doc).map(|doc| match &doc.body {
-            WorkBody::Local(local) => WorkBody::Local(local.clone()),
-            WorkBody::Session {
-                session,
-                kind,
-                surface,
-            } => WorkBody::Session {
-                session: session.clone(),
-                kind: *kind,
-                surface: surface.clone(),
-            },
-        }) else {
-            return;
-        };
-        match body {
-            WorkBody::Local(local) => local.update(cx, |local, cx| local.open_shell(cx)),
-            WorkBody::Session { session, .. } => {
-                session.update(cx, |session, cx| session.open_extra_terminal(cx));
-            }
-        }
-    }
-
     fn activate_shell_tab(&mut self, tab: StripTab, cx: &mut Context<Self>) {
         self.activate_doc(tab.doc, cx);
+        if tab.sftp {
+            return;
+        }
         match self.docs.get(tab.doc).map(|doc| match &doc.body {
             WorkBody::Local(local) => WorkBody::Local(local.clone()),
             WorkBody::Session {
@@ -793,9 +792,24 @@ impl Workspace {
     }
 
     fn close_shell_tab(&mut self, tab: StripTab, cx: &mut Context<Self>) {
+        if tab.sftp {
+            self.close_doc(tab.doc, true, cx);
+            return;
+        }
         let count = self.shell_count(tab.doc, cx);
         if close_last_shell_closes_connection(count) {
-            self.close_doc(tab.doc, true, cx);
+            // The last numbered shell closes the connection, including its
+            // SFTP tab.
+            if let Some(session) = self
+                .docs
+                .get(tab.doc)
+                .and_then(|doc| doc.session().cloned())
+            {
+                self.remove_session(&session, cx);
+                cx.emit(WorkspaceEvent::SessionUnused(session));
+            } else {
+                self.close_doc(tab.doc, true, cx);
+            }
             return;
         }
         match self.docs.get(tab.doc).map(|doc| match &doc.body {
@@ -817,6 +831,17 @@ impl Workspace {
                 session.update(cx, |session, cx| session.close_terminal(tab.shell, cx));
             }
             None => {}
+        }
+    }
+
+    /// Close the SFTP tab in front. The connection stays while a shell tab
+    /// remains; the last tab of that connection closes it.
+    pub(crate) fn close_focused_sftp(&mut self, cx: &mut Context<Self>) {
+        let Some(ix) = self.shown(self.current_pane()) else {
+            return;
+        };
+        if self.docs.get(ix).is_some_and(WorkDoc::is_sftp) {
+            self.close_doc(ix, true, cx);
         }
     }
 
@@ -875,7 +900,7 @@ impl Workspace {
         let before = self.tab_slot == Some((tab.doc, tab.shell, false));
         let after = self.tab_slot == Some((tab.doc, tab.shell, true));
         h_flex()
-            .id(("work-tab", tab.doc * 16 + tab.shell))
+            .id(("work-tab", tab.doc * 32 + tab.shell * 2 + tab.sftp as usize))
             .relative()
             .h(px(26.))
             .px(px(8.))
@@ -913,7 +938,10 @@ impl Workspace {
             })
             .child(
                 div()
-                    .id(("work-tab-close", tab.doc * 16 + tab.shell))
+                    .id((
+                        "work-tab-close",
+                        tab.doc * 32 + tab.shell * 2 + tab.sftp as usize,
+                    ))
                     .px(px(2.))
                     .rounded(px(3.))
                     .text_color(theme::text_dim())
@@ -990,18 +1018,25 @@ impl Workspace {
                     None,
                 )
             }
-            Some(WorkBody::Session { session, .. }) => {
+            Some(WorkBody::Session { session, kind, .. }) => {
                 let session = session.read(cx);
-                let icon = if session.shows_files() {
-                    "icons/folder-open.svg"
-                } else {
-                    "icons/square-terminal.svg"
-                };
-                if session.shell_count() == 0 {
-                    (icon, session.placeholder_tab_label(), None, None)
+                if tab.sftp || *kind == WorkKind::Sftp {
+                    (
+                        "icons/folder-open.svg",
+                        sftp_tab_label(session.conn_info.display_name()),
+                        None,
+                        None,
+                    )
+                } else if session.shell_count() == 0 {
+                    (
+                        "icons/square-terminal.svg",
+                        session.placeholder_tab_label(),
+                        None,
+                        None,
+                    )
                 } else {
                     (
-                        icon,
+                        "icons/square-terminal.svg",
                         session.shell_tab_label(tab.shell, cx),
                         session.shell_tab_color(tab.shell, cx),
                         session.shell_tab_tooltip(tab.shell, cx),
@@ -1019,6 +1054,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.activate_shell_tab(tab, cx);
+        if tab.sftp {
+            return;
+        }
         match self.docs.get(tab.doc).map(|doc| match &doc.body {
             WorkBody::Local(local) => WorkBody::Local(local.clone()),
             WorkBody::Session {
@@ -1057,7 +1095,8 @@ impl Workspace {
         let after = self
             .tab_slot
             .is_some_and(|(doc, shell, after)| doc == target.doc && shell == target.shell && after);
-        if dragged.ix == target.doc {
+        let dragged_sftp = self.docs.get(dragged.ix).is_some_and(WorkDoc::is_sftp);
+        if dragged.ix == target.doc && !target.sftp && !dragged_sftp {
             match self
                 .docs
                 .get(target.doc)
@@ -1071,6 +1110,7 @@ impl Workspace {
                         StripTab {
                             doc: target.doc,
                             shell: dragged.shell,
+                            sftp: false,
                         },
                         cx,
                     );
