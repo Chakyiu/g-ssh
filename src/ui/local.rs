@@ -19,7 +19,7 @@ use crate::ui::menu::{ContextMenu, ContextMenuItem};
 use crate::ui::session::panel::{
     panel_resize_handle, PanelHost, PanelResize, SelectionCite, ServerPanel, ServerPanelEvent,
 };
-use crate::ui::terminal::tabs::{next_shell_number, reorder_visible, SERVER_PANEL_SHORTCUT};
+use crate::ui::terminal::tabs::{next_shell_number, SERVER_PANEL_SHORTCUT};
 use crate::ui::terminal::view::{TerminalEvent, TerminalView};
 use crate::ui::VaultState;
 
@@ -350,35 +350,6 @@ impl LocalTerminal {
 
     pub(crate) fn close_shell_at(&mut self, index: usize, cx: &mut Context<Self>) {
         self.close_shell(index, cx);
-    }
-
-    /// Move one local shell to sit before `target`, or after it when `after`.
-    pub(crate) fn reorder_shell(
-        &mut self,
-        from: usize,
-        target: usize,
-        after: bool,
-        cx: &mut Context<Self>,
-    ) -> usize {
-        if from >= self.shells.len() || target >= self.shells.len() {
-            return from;
-        }
-        if from == target {
-            self.activate(from, cx);
-            return from;
-        }
-        let old_len = self.shells.len();
-        let order = reorder_visible(&(0..old_len).collect::<Vec<_>>(), from, target, after);
-        let active_id = self.active;
-        let mut taken: Vec<Option<LocalShell>> = self.shells.drain(..).map(Some).collect();
-        self.shells = order
-            .iter()
-            .filter_map(|ix| taken.get_mut(*ix).and_then(Option::take))
-            .collect();
-        self.active = order.iter().position(|ix| *ix == active_id).unwrap_or(0);
-        self.focus_pending = true;
-        cx.notify();
-        order.iter().position(|ix| *ix == from).unwrap_or(from)
     }
 
     pub(crate) fn agent_shells(

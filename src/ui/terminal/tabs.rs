@@ -994,17 +994,6 @@ impl ServerSession {
         tab_tooltip(&label, title.as_deref(), file.as_deref())
     }
 
-    pub(crate) fn reorder_shell_tab(
-        &mut self,
-        ix: usize,
-        before: Option<usize>,
-        after: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let pane = self.pane_for(ix).unwrap_or_else(|| self.current_pane());
-        self.move_into_pane(ix, pane, before, after, cx);
-    }
-
     pub(crate) fn placeholder_tab_label(&self) -> String {
         tab_label(self.conn_info.display_name(), 1, None)
     }

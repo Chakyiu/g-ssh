@@ -1,9 +1,9 @@
 //! One row of numbered shell tabs for open connections and the local shell.
 //! A connection's first shell is "{connection} - 1". SFTP is a tab on that
 //! same row. A middle-click closes that shell, or the connection when it is
-//! the last shell. Dropping a tab on another tab reorders the strip. Dropping
-//! it on an edge splits that cell, so two different connections can sit side
-//! by side.
+//! the last shell. Dropping a tab on another tab reorders that one tab, so
+//! shells from different connections can sit in any order. Dropping it on an
+//! edge splits that cell, so two different connections can sit side by side.
 
 use crate::ui::scale::px;
 use gpui::prelude::*;
@@ -24,7 +24,8 @@ use crate::ui::local::LocalTerminal;
 use crate::ui::session::{DockEdge, LayoutNode, ServerSession, TermPane};
 use crate::ui::terminal::tabs::{
     bounds_contain, close_last_shell_closes_connection, collapse_layout, dock_edge_at, first_pane,
-    layout_contains, replace_leaf, sftp_tab_label, tab_insert_index, tab_insert_mark,
+    layout_contains, reorder_visible, replace_leaf, sftp_tab_label, tab_insert_index,
+    tab_insert_mark,
 };
 use crate::ui::terminal::view::TabColor;
 
@@ -128,6 +129,9 @@ pub(crate) struct Workspace {
     /// The tab under the pointer: connection doc, shell index, and whether
     /// the drop lands on its right half.
     tab_slot: Option<(usize, usize, bool)>,
+    /// Visible tab order for each cell. Shells and SFTP tabs from different
+    /// connections can mix here.
+    strips: Vec<Vec<StripTab>>,
     show_hosts: bool,
 }
 
@@ -147,6 +151,7 @@ impl Workspace {
             dragging: None,
             hover: None,
             tab_slot: None,
+            strips: vec![Vec::new()],
             show_hosts: true,
         }
     }
@@ -460,6 +465,9 @@ impl Workspace {
                 pane.active = pane.tabs.first().copied().unwrap_or(0);
             }
         }
+        for strip in &mut self.strips {
+            *strip = forget_strip_doc(strip, closed);
+        }
         let layout = std::mem::replace(&mut self.layout, LayoutNode::Pane(0));
         self.layout = collapse_layout(layout, &self.panes);
         if !layout_contains(&self.layout, self.focused_pane) {
@@ -541,7 +549,7 @@ impl Workspace {
     /// Connections in the order the tab strips read, first cell first.
     fn session_order(&self) -> Vec<Entity<ServerSession>> {
         let mut docs = Vec::new();
-        walk_docs(&self.layout, &self.panes, &mut docs);
+        walk_strip_docs(&self.layout, &self.strips, &self.panes, &mut docs);
         let mut sessions = Vec::new();
         for ix in docs {
             let Some(session) = self.docs.get(ix).and_then(|doc| doc.session().cloned()) else {
@@ -589,6 +597,7 @@ impl Workspace {
             tabs: vec![ix],
             active: ix,
         });
+        self.strips.push(Vec::new());
         let horizontal = matches!(edge, DockEdge::Left | DockEdge::Right);
         let new_first = matches!(edge, DockEdge::Left | DockEdge::Top);
         let split_id = self.next_split_id;
@@ -617,16 +626,27 @@ impl Workspace {
     }
 }
 
-fn walk_docs(node: &LayoutNode, panes: &[TermPane], out: &mut Vec<usize>) {
+fn walk_strip_docs(
+    node: &LayoutNode,
+    strips: &[Vec<StripTab>],
+    panes: &[TermPane],
+    out: &mut Vec<usize>,
+) {
     match node {
         LayoutNode::Pane(id) => {
-            if let Some(pane) = panes.get(*id) {
+            if let Some(strip) = strips.get(*id).filter(|strip| !strip.is_empty()) {
+                for tab in strip {
+                    if !out.contains(&tab.doc) {
+                        out.push(tab.doc);
+                    }
+                }
+            } else if let Some(pane) = panes.get(*id) {
                 out.extend(pane.tabs.iter().copied());
             }
         }
         LayoutNode::Split { first, second, .. } => {
-            walk_docs(first, panes, out);
-            walk_docs(second, panes, out);
+            walk_strip_docs(first, strips, panes, out);
+            walk_strip_docs(second, strips, panes, out);
         }
     }
 }
@@ -637,11 +657,87 @@ struct DraggedDoc {
     shell: usize,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct StripTab {
     doc: usize,
     shell: usize,
     sftp: bool,
+}
+
+/// Keep the stored order for tabs that are still open, then append any tab
+/// that is new since the last paint.
+fn sync_strip(stored: &[StripTab], live: &[StripTab]) -> Vec<StripTab> {
+    let mut next: Vec<StripTab> = stored
+        .iter()
+        .copied()
+        .filter(|tab| live.contains(tab))
+        .collect();
+    for tab in live {
+        if !next.contains(tab) {
+            next.push(*tab);
+        }
+    }
+    next
+}
+
+/// Move `from` to sit before `target`, or after it when `after`.
+fn reorder_strip(
+    order: &[StripTab],
+    from: StripTab,
+    target: StripTab,
+    after: bool,
+) -> Vec<StripTab> {
+    let Some(from_ix) = order.iter().position(|tab| *tab == from) else {
+        return order.to_vec();
+    };
+    let Some(target_ix) = order.iter().position(|tab| *tab == target) else {
+        return order.to_vec();
+    };
+    let indices: Vec<usize> = (0..order.len()).collect();
+    reorder_visible(&indices, from_ix, target_ix, after)
+        .into_iter()
+        .map(|ix| order[ix])
+        .collect()
+}
+
+/// Drop every tab of `closed`, and shift later doc indices down by one.
+fn forget_strip_doc(strip: &[StripTab], closed: usize) -> Vec<StripTab> {
+    strip
+        .iter()
+        .filter_map(|tab| {
+            if tab.doc == closed {
+                None
+            } else if tab.doc > closed {
+                Some(StripTab {
+                    doc: tab.doc - 1,
+                    ..*tab
+                })
+            } else {
+                Some(*tab)
+            }
+        })
+        .collect()
+}
+
+/// Drop the closed shell of `doc`, and shift later shell indices of that doc.
+fn forget_strip_shell(strip: &[StripTab], doc: usize, closed: usize) -> Vec<StripTab> {
+    strip
+        .iter()
+        .filter_map(|tab| {
+            if tab.doc != doc || tab.sftp {
+                Some(*tab)
+            } else if tab.shell == closed {
+                None
+            } else if tab.shell > closed {
+                Some(StripTab {
+                    shell: tab.shell - 1,
+                    ..*tab
+                })
+            } else {
+                Some(*tab)
+            }
+        })
+        .collect()
 }
 
 struct DocGhost {
@@ -665,7 +761,7 @@ impl Render for DocGhost {
 }
 
 impl Workspace {
-    fn strip_tabs(&self, pane: usize, cx: &App) -> Vec<StripTab> {
+    fn live_tabs(&self, pane: usize, cx: &App) -> Vec<StripTab> {
         let docs = self
             .panes
             .get(pane)
@@ -699,6 +795,38 @@ impl Workspace {
             }
         }
         tabs
+    }
+
+    fn sync_strips(&mut self, cx: &App) {
+        if self.strips.len() < self.panes.len() {
+            self.strips.resize(self.panes.len(), Vec::new());
+        }
+        for pane in 0..self.panes.len() {
+            let live = self.live_tabs(pane, cx);
+            let stored = self.strips.get(pane).cloned().unwrap_or_default();
+            self.strips[pane] = sync_strip(&stored, &live);
+        }
+    }
+
+    fn strip_tabs(&self, pane: usize, cx: &App) -> Vec<StripTab> {
+        match self.strips.get(pane) {
+            Some(strip) if !strip.is_empty() => strip.clone(),
+            _ => self.live_tabs(pane, cx),
+        }
+    }
+
+    fn dragged_strip_tab(&self, dragged: &DraggedDoc) -> StripTab {
+        StripTab {
+            doc: dragged.ix,
+            shell: dragged.shell,
+            sftp: self.docs.get(dragged.ix).is_some_and(WorkDoc::is_sftp),
+        }
+    }
+
+    fn forget_closed_shell(&mut self, doc: usize, shell: usize) {
+        for strip in &mut self.strips {
+            *strip = forget_strip_shell(strip, doc, shell);
+        }
     }
 
     fn shell_count(&self, doc: usize, cx: &App) -> usize {
@@ -765,7 +893,7 @@ impl Workspace {
                     }),
                 )
                 .on_drop(cx.listener(move |this, doc: &DraggedDoc, _, cx| {
-                    this.move_into(doc.ix, pane, None, cx);
+                    this.drop_shell_on_strip(doc, pane, cx);
                 }));
         }
         h_flex()
@@ -849,6 +977,7 @@ impl Workspace {
             }
             None => {}
         }
+        self.forget_closed_shell(tab.doc, tab.shell);
     }
 
     /// Close the SFTP tab in front. The connection stays while a shell tab
@@ -1109,55 +1238,72 @@ impl Workspace {
         pane: usize,
         cx: &mut Context<Self>,
     ) {
+        self.sync_strips(cx);
         let after = self
             .tab_slot
             .is_some_and(|(doc, shell, after)| doc == target.doc && shell == target.shell && after);
-        let dragged_sftp = self.docs.get(dragged.ix).is_some_and(WorkDoc::is_sftp);
-        if dragged.ix == target.doc && !target.sftp && !dragged_sftp {
-            match self.docs.get(target.doc).map(|doc| match &doc.body {
-                WorkBody::Local(local) => WorkBody::Local(local.clone()),
-                WorkBody::Session {
-                    session,
-                    kind,
-                    surface,
-                } => WorkBody::Session {
-                    session: session.clone(),
-                    kind: *kind,
-                    surface: surface.clone(),
-                },
-            }) {
-                Some(WorkBody::Local(local)) => {
-                    let shell = local.update(cx, |local, cx| {
-                        local.reorder_shell(dragged.shell, target.shell, after, cx)
-                    });
-                    self.activate_shell_tab(
-                        StripTab {
-                            doc: target.doc,
-                            shell,
-                            sftp: false,
-                        },
-                        cx,
-                    );
-                    return;
-                }
-                Some(WorkBody::Session { session, .. }) => {
-                    session.update(cx, |session, cx| {
-                        session.reorder_shell_tab(dragged.shell, Some(target.shell), after, cx);
-                    });
-                    self.activate_shell_tab(
-                        StripTab {
-                            doc: target.doc,
-                            shell: dragged.shell,
-                            sftp: false,
-                        },
-                        cx,
-                    );
-                    return;
-                }
-                None => {}
+        let from = self.dragged_strip_tab(dragged);
+        if from == target {
+            self.dragging = None;
+            self.hover = None;
+            self.tab_slot = None;
+            self.activate_shell_tab(from, cx);
+            return;
+        }
+        if self.pane_for(from.doc) == Some(pane) {
+            self.dragging = None;
+            self.hover = None;
+            self.tab_slot = None;
+            if let Some(strip) = self.strips.get_mut(pane) {
+                *strip = reorder_strip(strip, from, target, after);
             }
+            self.activate_shell_tab(from, cx);
+            self.emit_order(cx);
+            return;
         }
         self.move_into(dragged.ix, pane, Some((target.doc, after)), cx);
+        self.sync_strips(cx);
+        self.place_doc_tabs(pane, dragged.ix, Some((target, after)));
+        cx.notify();
+    }
+
+    /// Drop on the empty part of a strip. A tab already in this cell stays
+    /// where it is. A tab from another cell brings its connection over.
+    fn drop_shell_on_strip(&mut self, dragged: &DraggedDoc, pane: usize, cx: &mut Context<Self>) {
+        self.sync_strips(cx);
+        let from = self.dragged_strip_tab(dragged);
+        if self.pane_for(from.doc) == Some(pane) {
+            self.dragging = None;
+            self.hover = None;
+            self.tab_slot = None;
+            self.activate_shell_tab(from, cx);
+            return;
+        }
+        self.move_into(dragged.ix, pane, None, cx);
+        self.sync_strips(cx);
+    }
+
+    /// After a connection moves into this cell, put its tabs at the drop.
+    fn place_doc_tabs(&mut self, pane: usize, doc: usize, at: Option<(StripTab, bool)>) {
+        let Some(strip) = self.strips.get_mut(pane) else {
+            return;
+        };
+        let moved: Vec<StripTab> = strip.iter().copied().filter(|tab| tab.doc == doc).collect();
+        if moved.is_empty() {
+            return;
+        }
+        strip.retain(|tab| tab.doc != doc);
+        let insert_at = match at {
+            Some((target, after)) => strip
+                .iter()
+                .position(|tab| *tab == target)
+                .map(|pos| if after { pos + 1 } else { pos })
+                .unwrap_or(strip.len()),
+            None => strip.len(),
+        };
+        for (offset, tab) in moved.into_iter().enumerate() {
+            strip.insert(insert_at + offset, tab);
+        }
     }
 
     fn track_tab_slot(
@@ -1346,10 +1492,11 @@ impl Workspace {
                 if let Some((id, edge)) = this.hover {
                     if id == pane {
                         this.dock_on_edge(doc.ix, pane, edge, cx);
+                        this.sync_strips(cx);
                         return;
                     }
                 }
-                this.move_into(doc.ix, pane, None, cx);
+                this.drop_shell_on_strip(doc, pane, cx);
             }))
             .into_any_element()
     }
@@ -1366,7 +1513,61 @@ impl Render for Workspace {
             self.hover = None;
             self.tab_slot = None;
         }
+        self.sync_strips(cx);
         let layout = self.layout.clone();
         self.render_node(&layout, cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tab(doc: usize, shell: usize) -> StripTab {
+        StripTab {
+            doc,
+            shell,
+            sftp: false,
+        }
+    }
+
+    #[test]
+    fn a_tab_can_sit_between_shells_from_another_connection() {
+        // mac@mac - 1, ai@pc - 2, ai@pc - 1
+        let order = [tab(0, 0), tab(1, 1), tab(1, 0)];
+        // Drop mac@mac - 1 on the right half of ai@pc - 2.
+        let next = reorder_strip(&order, tab(0, 0), tab(1, 1), true);
+        assert_eq!(next, vec![tab(1, 1), tab(0, 0), tab(1, 0)]);
+    }
+
+    #[test]
+    fn same_connection_reorder_still_moves_one_shell() {
+        let order = [tab(1, 0), tab(1, 1)];
+        let next = reorder_strip(&order, tab(1, 1), tab(1, 0), false);
+        assert_eq!(next, vec![tab(1, 1), tab(1, 0)]);
+    }
+
+    #[test]
+    fn a_new_shell_lands_at_the_end_without_regrouping() {
+        let stored = [tab(1, 1), tab(0, 0), tab(1, 0)];
+        let live = [tab(0, 0), tab(1, 0), tab(1, 1), tab(1, 2)];
+        assert_eq!(
+            sync_strip(&stored, &live),
+            vec![tab(1, 1), tab(0, 0), tab(1, 0), tab(1, 2)]
+        );
+    }
+
+    #[test]
+    fn closing_a_shell_keeps_the_mixed_order_of_the_rest() {
+        let stored = [tab(1, 1), tab(0, 0), tab(1, 0)];
+        let next = forget_strip_shell(&stored, 1, 1);
+        assert_eq!(next, vec![tab(0, 0), tab(1, 0)]);
+    }
+
+    #[test]
+    fn closing_a_connection_drops_its_tabs_and_shifts_later_docs() {
+        let stored = [tab(1, 1), tab(0, 0), tab(1, 0), tab(2, 0)];
+        let next = forget_strip_doc(&stored, 0);
+        assert_eq!(next, vec![tab(0, 1), tab(0, 0), tab(1, 0)]);
     }
 }
