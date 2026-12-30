@@ -681,8 +681,16 @@ impl Workspace {
                 });
                 continue;
             }
-            let shells = self.shell_count(doc, cx).max(1);
-            for shell in 0..shells {
+            let shells = self.shell_indices(doc, cx);
+            if shells.is_empty() {
+                tabs.push(StripTab {
+                    doc,
+                    shell: 0,
+                    sftp: false,
+                });
+                continue;
+            }
+            for shell in shells {
                 tabs.push(StripTab {
                     doc,
                     shell,
@@ -698,6 +706,15 @@ impl Workspace {
             Some(WorkBody::Local(local)) => local.read(cx).shell_count(),
             Some(WorkBody::Session { session, .. }) => session.read(cx).shell_count(),
             None => 0,
+        }
+    }
+
+    /// Shell indices in the order this tab row paints them.
+    fn shell_indices(&self, doc: usize, cx: &App) -> Vec<usize> {
+        match self.docs.get(doc).map(|doc| &doc.body) {
+            Some(WorkBody::Local(local)) => (0..local.read(cx).shell_count()).collect(),
+            Some(WorkBody::Session { session, .. }) => session.read(cx).shell_strip_order(),
+            None => Vec::new(),
         }
     }
 
@@ -1097,12 +1114,33 @@ impl Workspace {
             .is_some_and(|(doc, shell, after)| doc == target.doc && shell == target.shell && after);
         let dragged_sftp = self.docs.get(dragged.ix).is_some_and(WorkDoc::is_sftp);
         if dragged.ix == target.doc && !target.sftp && !dragged_sftp {
-            match self
-                .docs
-                .get(target.doc)
-                .and_then(|doc| doc.session().cloned())
-            {
-                Some(session) => {
+            match self.docs.get(target.doc).map(|doc| match &doc.body {
+                WorkBody::Local(local) => WorkBody::Local(local.clone()),
+                WorkBody::Session {
+                    session,
+                    kind,
+                    surface,
+                } => WorkBody::Session {
+                    session: session.clone(),
+                    kind: *kind,
+                    surface: surface.clone(),
+                },
+            }) {
+                Some(WorkBody::Local(local)) => {
+                    let shell = local.update(cx, |local, cx| {
+                        local.reorder_shell(dragged.shell, target.shell, after, cx)
+                    });
+                    self.activate_shell_tab(
+                        StripTab {
+                            doc: target.doc,
+                            shell,
+                            sftp: false,
+                        },
+                        cx,
+                    );
+                    return;
+                }
+                Some(WorkBody::Session { session, .. }) => {
                     session.update(cx, |session, cx| {
                         session.reorder_shell_tab(dragged.shell, Some(target.shell), after, cx);
                     });

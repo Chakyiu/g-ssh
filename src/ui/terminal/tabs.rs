@@ -76,16 +76,40 @@ fn file_name(path: &str) -> &str {
 const MAX_TAB_TITLE: usize = 80;
 
 /// The name on a tab: a custom one, else `{connection} - 1`, `{connection} - 2`.
-pub(crate) fn tab_label(connection: &str, index: usize, title: Option<&str>) -> String {
+/// `number` is the stable shell number, starting at 1. Closing a tab does not
+/// renumber the shells that remain.
+pub(crate) fn tab_label(connection: &str, number: usize, title: Option<&str>) -> String {
     if let Some(title) = title.map(str::trim).filter(|title| !title.is_empty()) {
         return title.to_string();
     }
-    format!("{connection} - {}", index + 1)
+    format!("{connection} - {number}")
 }
 
 /// Local shells use the same numbering, under the name Local.
-pub(crate) fn local_tab_label(index: usize, title: Option<&str>) -> String {
-    tab_label("Local", index, title)
+pub(crate) fn local_tab_label(number: usize, title: Option<&str>) -> String {
+    tab_label("Local", number, title)
+}
+
+/// The next shell number for a connection: one past the highest number still
+/// open. Gaps stay unused. If 1 and 3 remain, the next shell is 4.
+pub(crate) fn next_shell_number(numbers: &[usize]) -> usize {
+    numbers.iter().copied().max().unwrap_or(0) + 1
+}
+
+/// Move `from` in `order` to sit before `target`, or after it when `after`.
+pub(crate) fn reorder_visible(
+    order: &[usize],
+    from: usize,
+    target: usize,
+    after: bool,
+) -> Vec<usize> {
+    if from == target || !order.contains(&from) {
+        return order.to_vec();
+    }
+    let mut next: Vec<usize> = order.iter().copied().filter(|ix| *ix != from).collect();
+    let pos = tab_insert_index(&next, Some(target), after);
+    next.insert(pos.min(next.len()), from);
+    next
 }
 
 /// The SFTP tab sits on the same row as the numbered shells.
@@ -453,9 +477,30 @@ impl ServerSession {
             },
         )
         .detach();
+        let number = next_shell_number(&self.shell_numbers(cx));
+        terminal.update(cx, |view, _| view.shell_number = number);
         self.terminals.push(terminal);
         let ix = self.terminals.len() - 1;
         self.adopt_terminal(ix);
+    }
+
+    fn shell_numbers(&self, cx: &App) -> Vec<usize> {
+        self.terminals
+            .iter()
+            .map(|terminal| terminal.read(cx).shell_number)
+            .collect()
+    }
+
+    /// Shell indices in the order the workspace row should paint them.
+    pub(crate) fn shell_strip_order(&self) -> Vec<usize> {
+        let mut order = Vec::new();
+        self.collect_tabs(&self.layout, &mut order);
+        for ix in 0..self.terminals.len() {
+            if !order.contains(&ix) {
+                order.push(ix);
+            }
+        }
+        order
     }
 
     /// Replace every shell with `shells`, keeping each tab's name and colour.
@@ -465,7 +510,7 @@ impl ServerSession {
             .iter()
             .map(|terminal| {
                 let view = terminal.read(cx);
-                (view.tab_title.clone(), view.tab_color)
+                (view.tab_title.clone(), view.tab_color, view.shell_number)
             })
             .collect();
         let panes = self.panes.clone();
@@ -476,10 +521,11 @@ impl ServerSession {
         for shell in shells {
             self.add_terminal(shell, cx);
         }
-        for (terminal, (title, color)) in self.terminals.iter().zip(tab_looks) {
+        for (terminal, (title, color, number)) in self.terminals.iter().zip(tab_looks) {
             terminal.update(cx, |view, _| {
                 view.tab_title = title;
                 view.tab_color = color;
+                view.shell_number = number;
             });
         }
         // A shell the server refused to reopen may have been the active one.
@@ -902,8 +948,19 @@ impl ServerSession {
             .unwrap_or((None, None, None))
     }
 
-    fn default_tab_label(&self, ix: usize, _cx: &App) -> String {
-        tab_label(self.conn_info.display_name(), ix, None)
+    fn shell_number(&self, ix: usize, cx: &App) -> usize {
+        self.terminals
+            .get(ix)
+            .map(|terminal| terminal.read(cx).shell_number)
+            .unwrap_or(ix + 1)
+    }
+
+    fn default_tab_label(&self, ix: usize, cx: &App) -> String {
+        tab_label(
+            self.conn_info.display_name(),
+            self.shell_number(ix, cx),
+            None,
+        )
     }
 
     pub(crate) fn shell_count(&self) -> usize {
@@ -916,7 +973,11 @@ impl ServerSession {
 
     pub(crate) fn shell_tab_label(&self, ix: usize, cx: &App) -> String {
         let (title, _, _) = self.tab_meta(ix, cx);
-        tab_label(self.conn_info.display_name(), ix, title.as_deref())
+        tab_label(
+            self.conn_info.display_name(),
+            self.shell_number(ix, cx),
+            title.as_deref(),
+        )
     }
 
     pub(crate) fn shell_tab_color(&self, ix: usize, cx: &App) -> Option<TabColor> {
@@ -925,7 +986,11 @@ impl ServerSession {
 
     pub(crate) fn shell_tab_tooltip(&self, ix: usize, cx: &App) -> Option<String> {
         let (title, _, file) = self.tab_meta(ix, cx);
-        let label = tab_label(self.conn_info.display_name(), ix, title.as_deref());
+        let label = tab_label(
+            self.conn_info.display_name(),
+            self.shell_number(ix, cx),
+            title.as_deref(),
+        );
         tab_tooltip(&label, title.as_deref(), file.as_deref())
     }
 
@@ -941,7 +1006,7 @@ impl ServerSession {
     }
 
     pub(crate) fn placeholder_tab_label(&self) -> String {
-        tab_label(self.conn_info.display_name(), 0, None)
+        tab_label(self.conn_info.display_name(), 1, None)
     }
 
     pub(crate) fn request_tab_menu(
@@ -1699,19 +1764,40 @@ mod tests {
 
     #[test]
     fn a_custom_name_replaces_the_numbered_connection_name() {
-        assert_eq!(tab_label("mac@mac", 0, Some("logs")), "logs");
-        assert_eq!(tab_label("mac@mac", 0, None), "mac@mac - 1");
-        assert_eq!(tab_label("mac@mac", 1, None), "mac@mac - 2");
-        assert_eq!(tab_label("mac@mac", 2, None), "mac@mac - 3");
-        assert_eq!(local_tab_label(0, None), "Local - 1");
-        assert_eq!(local_tab_label(1, None), "Local - 2");
+        assert_eq!(tab_label("mac@mac", 1, Some("logs")), "logs");
+        assert_eq!(tab_label("mac@mac", 1, None), "mac@mac - 1");
+        assert_eq!(tab_label("mac@mac", 2, None), "mac@mac - 2");
+        assert_eq!(tab_label("mac@mac", 3, None), "mac@mac - 3");
+        assert_eq!(local_tab_label(1, None), "Local - 1");
+        assert_eq!(local_tab_label(2, None), "Local - 2");
         assert_eq!(sftp_tab_label("mac@mac"), "mac@mac SFTP");
     }
 
     #[test]
     fn extra_shells_keep_the_connection_name_and_the_next_number() {
-        assert_eq!(tab_label("prod-web", 0, None), "prod-web - 1");
-        assert_eq!(tab_label("prod-web", 1, None), "prod-web - 2");
+        assert_eq!(tab_label("prod-web", 1, None), "prod-web - 1");
+        assert_eq!(tab_label("prod-web", 2, None), "prod-web - 2");
+    }
+
+    #[test]
+    fn closing_shell_two_keeps_one_and_three() {
+        let remaining: Vec<usize> = [1, 2, 3]
+            .into_iter()
+            .filter(|number| *number != 2)
+            .collect();
+        assert_eq!(remaining, vec![1, 3]);
+        assert_eq!(tab_label("mac@mac", remaining[0], None), "mac@mac - 1");
+        assert_eq!(tab_label("mac@mac", remaining[1], None), "mac@mac - 3");
+        assert_eq!(next_shell_number(&remaining), 4);
+        assert_eq!(next_shell_number(&[1, 2]), 3);
+        assert_eq!(next_shell_number(&[]), 1);
+    }
+
+    #[test]
+    fn dropping_a_tab_moves_it_in_the_visible_order() {
+        assert_eq!(reorder_visible(&[0, 1, 2], 2, 0, false), vec![2, 0, 1]);
+        assert_eq!(reorder_visible(&[0, 1, 2], 0, 2, true), vec![1, 2, 0]);
+        assert_eq!(reorder_visible(&[0, 1, 2], 1, 1, true), vec![0, 1, 2]);
     }
 
     #[test]

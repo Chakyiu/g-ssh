@@ -19,7 +19,7 @@ use crate::ui::menu::{ContextMenu, ContextMenuItem};
 use crate::ui::session::panel::{
     panel_resize_handle, PanelHost, PanelResize, SelectionCite, ServerPanel, ServerPanelEvent,
 };
-use crate::ui::terminal::tabs::SERVER_PANEL_SHORTCUT;
+use crate::ui::terminal::tabs::{next_shell_number, reorder_visible, SERVER_PANEL_SHORTCUT};
 use crate::ui::terminal::view::{TerminalEvent, TerminalView};
 use crate::ui::VaultState;
 
@@ -38,6 +38,8 @@ const MAX_SHELLS: usize = 8;
 struct LocalShell {
     view: Entity<TerminalView>,
     exited: bool,
+    /// Stable number on the tab, starting at 1.
+    shell_number: usize,
 }
 
 pub struct LocalTerminal {
@@ -153,7 +155,7 @@ impl LocalTerminal {
     }
 
     fn active_label(&self) -> String {
-        crate::ui::terminal::tabs::local_tab_label(self.active, None)
+        self.shell_tab_label(self.active)
     }
 
     pub(crate) fn active_index(&self) -> usize {
@@ -161,7 +163,16 @@ impl LocalTerminal {
     }
 
     pub(crate) fn shell_tab_label(&self, index: usize) -> String {
-        crate::ui::terminal::tabs::local_tab_label(index, None)
+        let number = self
+            .shells
+            .get(index)
+            .map(|shell| shell.shell_number)
+            .unwrap_or(index + 1);
+        crate::ui::terminal::tabs::local_tab_label(number, None)
+    }
+
+    fn shell_numbers(&self) -> Vec<usize> {
+        self.shells.iter().map(|shell| shell.shell_number).collect()
     }
 
     pub(crate) fn request_tab_menu(
@@ -233,10 +244,14 @@ impl LocalTerminal {
         }
         let size = self.grid_size(cx);
         let index = self.active.min(self.shells.len());
+        let kept = self.shells.get(index).map(|shell| shell.shell_number);
         if index < self.shells.len() {
             self.shells.remove(index);
         }
         self.insert_shell(index, size, cx);
+        if let (Some(number), Some(shell)) = (kept, self.shells.get_mut(index)) {
+            shell.shell_number = number;
+        }
     }
 
     /// Close the shell in front. The last one stays: closing the view is the
@@ -290,11 +305,13 @@ impl LocalTerminal {
         })
         .detach();
         let index = index.min(self.shells.len());
+        let shell_number = next_shell_number(&self.shell_numbers());
         self.shells.insert(
             index,
             LocalShell {
                 view,
                 exited: false,
+                shell_number,
             },
         );
         self.active = index;
@@ -333,6 +350,35 @@ impl LocalTerminal {
 
     pub(crate) fn close_shell_at(&mut self, index: usize, cx: &mut Context<Self>) {
         self.close_shell(index, cx);
+    }
+
+    /// Move one local shell to sit before `target`, or after it when `after`.
+    pub(crate) fn reorder_shell(
+        &mut self,
+        from: usize,
+        target: usize,
+        after: bool,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        if from >= self.shells.len() || target >= self.shells.len() {
+            return from;
+        }
+        if from == target {
+            self.activate(from, cx);
+            return from;
+        }
+        let old_len = self.shells.len();
+        let order = reorder_visible(&(0..old_len).collect::<Vec<_>>(), from, target, after);
+        let active_id = self.active;
+        let mut taken: Vec<Option<LocalShell>> = self.shells.drain(..).map(Some).collect();
+        self.shells = order
+            .iter()
+            .filter_map(|ix| taken.get_mut(*ix).and_then(Option::take))
+            .collect();
+        self.active = order.iter().position(|ix| *ix == active_id).unwrap_or(0);
+        self.focus_pending = true;
+        cx.notify();
+        order.iter().position(|ix| *ix == from).unwrap_or(from)
     }
 
     pub(crate) fn agent_shells(

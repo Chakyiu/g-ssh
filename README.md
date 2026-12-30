@@ -8,9 +8,11 @@ sealed with the vault key.
 
 A host opens as a numbered shell tab, such as `mac@mac - 1`. Later shells
 on that same connection are `mac@mac - 2`, `mac@mac - 3`. Local shells are
-`Local - 1`, `Local - 2`. Add terminal on the host menu adds the next
-shell. Add SFTP tab puts that connection's files on the same row. A tab
-can be split so two hosts sit side by side.
+`Local - 1`, `Local - 2`. Closing a numbered tab leaves the other numbers
+as they are. Add terminal on the host menu opens the next unused number,
+so if `mac@mac - 1` and `mac@mac - 3` remain the new tab is `mac@mac - 4`.
+Add SFTP tab puts that connection's files on the same row. Drag a tab to
+reorder the row. A tab can be split so two hosts sit side by side.
 
 The window is this crate. SSH, SFTP, the terminal emulator, the vault, and
 account sync are in `core`. That library is imported as `gssh`, because Rust

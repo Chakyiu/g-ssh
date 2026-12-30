@@ -262,7 +262,7 @@ impl AppView {
             "selected": target.connection.as_deref() == Some(LOCAL_CONNECTION),
             "terminals": local_shells.iter().enumerate().map(|(ix, (id, _, alive, active))| json!({
                 "id": id,
-                "title": crate::ui::terminal::tabs::local_tab_label(ix, None),
+                "title": self.local_terminal.read(cx).shell_tab_label(ix),
                 "alive": alive,
                 "active": active,
                 "selected": target.terminal.as_deref() == Some(id.as_str()),
@@ -285,11 +285,7 @@ impl AppView {
                     let view = terminal.read(cx);
                     json!({
                         "id": view.agent_id,
-                        "title": crate::ui::terminal::tabs::tab_label(
-                            session.conn_info.display_name(),
-                            ix,
-                            view.tab_title.as_deref(),
-                        ),
+                        "title": session.shell_tab_label(ix, cx),
                         "alive": session.disconnected.is_none(),
                         "selected": target.terminal.as_deref() == Some(view.agent_id.as_str()),
                     })
