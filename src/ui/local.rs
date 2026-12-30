@@ -5,12 +5,12 @@
 use crate::ui::scale::px;
 use gpui::prelude::*;
 use gpui::{
-    div, Anchor, AnyElement, ClickEvent, Context, DragMoveEvent, Entity, EventEmitter,
-    Focusable as _, MouseButton, MouseDownEvent, Pixels, Point, StyleRefinement, Window,
+    div, Anchor, AnyElement, Context, DragMoveEvent, Entity, EventEmitter,
+    Focusable as _, Pixels, Point, StyleRefinement, Window,
 };
 
 use gpui_component::{
-    h_flex, tooltip::Tooltip, v_flex, ActiveTheme as _, Icon, IconName, WindowExt as _,
+    h_flex, tooltip::Tooltip, v_flex, ActiveTheme as _, Icon, WindowExt as _,
 };
 use gssh::ssh::shell::ShellHandle;
 use gssh::vault::SnippetBody;
@@ -21,7 +21,7 @@ use crate::ui::menu::{ContextMenu, ContextMenuItem};
 use crate::ui::session::panel::{
     panel_resize_handle, PanelHost, PanelResize, SelectionCite, ServerPanel, ServerPanelEvent,
 };
-use crate::ui::terminal::tabs::{NEW_TERMINAL_SHORTCUT, SERVER_PANEL_SHORTCUT};
+use crate::ui::terminal::tabs::SERVER_PANEL_SHORTCUT;
 use crate::ui::terminal::view::{TerminalEvent, TerminalView};
 use crate::ui::VaultState;
 
@@ -155,11 +155,28 @@ impl LocalTerminal {
     }
 
     fn active_label(&self) -> String {
-        if self.shells.len() <= 1 {
-            "Terminal".to_string()
-        } else {
-            format!("Term {}", self.active + 1)
-        }
+        crate::ui::terminal::tabs::local_tab_label(self.active, None)
+    }
+
+    pub(crate) fn active_index(&self) -> usize {
+        self.active
+    }
+
+    pub(crate) fn shell_tab_label(&self, index: usize) -> String {
+        crate::ui::terminal::tabs::local_tab_label(index, None)
+    }
+
+    pub(crate) fn request_tab_menu(
+        &mut self,
+        index: usize,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_tab_menu(index, position, cx);
+    }
+
+    pub(crate) fn can_add_shell(&self) -> bool {
+        self.shells.len() < MAX_SHELLS
     }
 
     fn toggle_agent(&mut self, cx: &mut Context<Self>) {
@@ -388,20 +405,6 @@ impl LocalTerminal {
             .active(|style| style.bg(theme::element_active()))
     }
 
-    fn render_add_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        let show_hint = hints::is_shown(cx);
-        self.header_button("local-new-shell", cx)
-            .tooltip(|window, cx| {
-                Tooltip::new(format!("New terminal ({NEW_TERMINAL_SHORTCUT})")).build(window, cx)
-            })
-            .when(show_hint, |el| el.child(hints::badge(hints::NEW_TERMINAL)))
-            .when(!show_hint, |el| {
-                el.child(Icon::new(IconName::Plus).size(px(12.)))
-            })
-            .on_click(cx.listener(|this, _, _, cx| this.open_shell(cx)))
-            .into_any_element()
-    }
-
     fn render_restart(&self, cx: &mut Context<Self>) -> AnyElement {
         self.header_button("local-restart", cx)
             .text_color(cx.theme().foreground)
@@ -410,69 +413,19 @@ impl LocalTerminal {
             .into_any_element()
     }
 
-    fn render_tab(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
-        let is_active = index == self.active;
-        let exited = self.shells.get(index).is_some_and(|shell| shell.exited);
-        let label = if self.shells.len() == 1 {
-            "Terminal".to_string()
-        } else {
-            format!("Term {}", index + 1)
-        };
-        let fg = cx.theme().foreground;
-        let close = (self.shells.len() > 1).then(|| {
-            div()
-                .id(("local-tab-close", index))
-                .px(px(2.))
-                .rounded(px(3.))
-                .text_color(theme::text_dim())
-                .hover(move |style| style.bg(theme::element_hover()).text_color(fg))
-                // Mouse-down, not click: it must not reach the tab under it.
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.close_shell(index, cx);
-                    }),
-                )
-                .child("\u{00D7}")
-        });
-        self.header_button(("local-tab", index), cx)
-            .when(is_active, |el| {
-                el.bg(theme::element())
-                    .text_color(fg)
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-            })
-            .when(self.shells.len() == 1, |el| {
-                el.child(status_dot(if exited {
-                    cx.theme().danger
-                } else {
-                    theme::status_online()
-                }))
-            })
-            .child(label)
-            .children(close)
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    this.open_tab_menu(index, event.position, cx);
-                }),
-            )
-            .on_click(cx.listener(move |this, _, _, cx| this.activate(index, cx)))
-            .on_aux_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                if event.is_middle_click() {
-                    cx.stop_propagation();
-                    this.close_shell(index, cx);
-                }
-            }))
-            .into_any_element()
-    }
-
-    fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_status_row(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let active_exited = self
             .shells
             .get(self.active)
             .is_some_and(|shell| shell.exited);
+        let err = self
+            .spawn_error
+            .as_ref()
+            .filter(|_| !self.shells.is_empty())
+            .cloned();
+        if !active_exited && err.is_none() {
+            return None;
+        }
         let mut strip = h_flex()
             .h(px(38.))
             .flex_none()
@@ -482,12 +435,6 @@ impl LocalTerminal {
             .items_center()
             .border_b_1()
             .border_color(theme::border());
-        for index in 0..self.shells.len() {
-            strip = strip.child(self.render_tab(index, cx));
-        }
-        if self.shells.len() < MAX_SHELLS {
-            strip = strip.child(self.render_add_button(cx));
-        }
         strip = strip.child(div().flex_1());
         if active_exited {
             strip = strip
@@ -500,11 +447,7 @@ impl LocalTerminal {
                 )
                 .child(self.render_restart(cx));
         }
-        if let Some(err) = self
-            .spawn_error
-            .as_ref()
-            .filter(|_| !self.shells.is_empty())
-        {
+        if let Some(err) = err {
             strip = strip.child(
                 div()
                     .pl(px(8.))
@@ -512,10 +455,10 @@ impl LocalTerminal {
                     .truncate()
                     .text_size(px(12.))
                     .text_color(cx.theme().danger)
-                    .child(err.clone()),
+                    .child(err),
             );
         }
-        strip.into_any_element()
+        Some(strip.into_any_element())
     }
 
     fn open_tab_menu(&mut self, index: usize, position: Point<Pixels>, cx: &mut Context<Self>) {
@@ -704,10 +647,6 @@ impl LocalTerminal {
     }
 }
 
-fn status_dot(color: gpui::Hsla) -> gpui::Div {
-    div().size(px(6.)).flex_none().rounded_full().bg(color)
-}
-
 fn machine_label() -> String {
     let user = std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
@@ -759,10 +698,11 @@ impl Render for LocalTerminal {
                 .child(terminal)
                 .into_any_element()
         };
+        let status = self.render_status_row(cx);
         let main = v_flex()
             .size_full()
             .overflow_hidden()
-            .child(self.render_header(cx))
+            .children(status)
             .child(body)
             .into_any_element();
         let panel = self.panel_shown.then(|| self.render_side_panel(window, cx));

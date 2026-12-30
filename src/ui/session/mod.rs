@@ -3068,14 +3068,8 @@ impl ServerSession {
                             .min_w_0()
                             .h_full()
                             .overflow_hidden()
-                            // A dock draws the main strip inside its own pane, so
-                            // the other pane's strip stays with that pane. The
-                            // strip stays up over the files too: its SFTP chip
-                            // is what switches back to the terminal.
-                            .when(!self.layout_has_split() && self.desktop.is_none(), |el| {
-                                el.child(self.render_session_tabs(cx))
-                            })
-                            .child(div().flex_1().min_h_0().overflow_hidden().child(body)),
+                            .child(div().flex_1().min_h_0().overflow_hidden().child(body))
+                            .children(self.render_terminal_tab_menu(cx)),
                     )
                     .children(server_panel),
             );

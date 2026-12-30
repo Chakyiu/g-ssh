@@ -3187,6 +3187,16 @@ impl AppView {
             self.close_local_or_leave(cx);
             return;
         }
+        let Some(session) = self.tabs.get(self.active_tab).cloned() else {
+            return;
+        };
+        let shell_count = session.read(cx).shell_count();
+        if !crate::ui::terminal::tabs::close_last_shell_closes_connection(shell_count) {
+            if let Some(ix) = session.read(cx).focused_shell() {
+                session.update(cx, |session, cx| session.close_terminal(ix, cx));
+            }
+            return;
+        }
         let idx = self.active_tab;
         self.close_tab(idx, cx);
     }
@@ -3931,5 +3941,23 @@ mod tests {
     fn tab_cycling_from_home_enters_at_the_ends() {
         assert_eq!(next_tab_index(3, 3), Some(0));
         assert_eq!(prev_tab_index(3, 3), Some(2));
+    }
+
+    #[test]
+    fn sftp_hosts_open_the_file_face_and_ssh_hosts_open_a_terminal() {
+        assert!(matches!(
+            primary_work(ConnectionKind::Sftp),
+            WorkKind::Sftp
+        ));
+        assert!(matches!(
+            primary_work(ConnectionKind::Ssh),
+            WorkKind::Terminal
+        ));
+    }
+
+    #[test]
+    fn closing_one_of_several_shells_keeps_the_connection() {
+        assert!(!crate::ui::terminal::tabs::close_last_shell_closes_connection(2));
+        assert!(crate::ui::terminal::tabs::close_last_shell_closes_connection(1));
     }
 }

@@ -1,10 +1,9 @@
-//! Terminal tabs: several shells for one host over the same SSH connection,
-//! so a second shell needs no second login. A right-click opens SFTP in that
-//! shell's folder, or renames the tab, or colours it. A middle-click closes
-//! it. Dragging a tab docks it into a second pane, which keeps its own tab
-//! list. Dropping a tab on an edge splits that cell, so the grid can grow to
-//! four, five, or more. SFTP for a host is its own workspace tab, opened from
-//! the host list or from a terminal tab.
+//! Shells for one host over the same SSH connection, so a second shell needs
+//! no second login. The numbered tabs live on the workspace row. A right-click
+//! opens SFTP in that shell's folder, or renames the tab, or colours it.
+//! Dropping a tab on an edge splits that cell, so the grid can grow to four,
+//! five, or more. SFTP opens from the host list, the sidebar, the palette, or
+//! a terminal tab menu.
 //!
 //! The methods belong to `ServerSession`. They live here so that the session
 //! module stays about the connection lifecycle.
@@ -12,8 +11,8 @@
 use crate::ui::scale::px;
 use gpui::prelude::*;
 use gpui::{
-    div, relative, Anchor, AnyElement, App, Bounds, ClickEvent, Context, DragMoveEvent, Entity,
-    Focusable as _, Hsla, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, SharedString,
+    div, relative, Anchor, AnyElement, App, Bounds, Context, DragMoveEvent, Entity,
+    Focusable as _, Hsla, MouseButton, MouseUpEvent, Pixels, Point, SharedString,
     Window,
 };
 
@@ -24,7 +23,7 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
     resizable::{h_resizable, resizable_panel, v_resizable, ResizableState},
     tooltip::Tooltip,
-    v_flex, ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _,
+    v_flex, ActiveTheme as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
 };
 
 use crate::preferences::Preferences;
@@ -77,27 +76,32 @@ fn file_name(path: &str) -> &str {
 /// How long a tab name may be. Longer pastes are cut, not rejected.
 const MAX_TAB_TITLE: usize = 80;
 
-/// The name on a tab: a custom one, else the file it edits, else "Terminal"
-/// or "Term 2" and so on.
-fn tab_label(index: usize, alone: bool, title: Option<&str>, edited_file: Option<&str>) -> String {
+/// The name on a tab: a custom one, else `{connection} - 1`, `{connection} - 2`.
+pub(crate) fn tab_label(connection: &str, index: usize, title: Option<&str>) -> String {
     if let Some(title) = title.map(str::trim).filter(|title| !title.is_empty()) {
         return title.to_string();
     }
-    match edited_file {
-        Some(path) if alone => file_name(path).to_string(),
-        Some(path) => format!("Term {} {}", index + 1, file_name(path)),
-        None if alone => "Terminal".to_string(),
-        None => format!("Term {}", index + 1),
-    }
+    format!("{connection} - {}", index + 1)
 }
 
-/// Full name, and the file path when the label does not already show it.
-fn tab_tooltip(title: Option<&str>, file: Option<&str>) -> Option<String> {
-    let title_overflows = title.is_some_and(|title| title.chars().count() > 18);
+/// Local shells use the same numbering, under the name Local.
+pub(crate) fn local_tab_label(index: usize, title: Option<&str>) -> String {
+    tab_label("Local", index, title)
+}
+
+/// Closing the last remaining shell of a connection closes the connection.
+pub(crate) fn close_last_shell_closes_connection(shell_count: usize) -> bool {
+    shell_count <= 1
+}
+
+/// Full name, and the file path when the tab is editing a file.
+fn tab_tooltip(label: &str, title: Option<&str>, file: Option<&str>) -> Option<String> {
+    let overflows = label.chars().count() > 18;
     match (title, file) {
         (Some(title), Some(path)) => Some(format!("{title} — {path}")),
-        (Some(title), None) if title_overflows => Some(title.to_string()),
-        (None, Some(path)) => Some(path.to_string()),
+        (None, Some(path)) => Some(format!("{label} — {path}")),
+        (Some(title), None) if overflows => Some(title.to_string()),
+        (None, None) if overflows => Some(label.to_string()),
         _ => None,
     }
 }
@@ -125,20 +129,11 @@ fn clean_tab_title(raw: &str) -> Option<String> {
     }
 }
 
-/// A custom colour, or the usual green.
-fn mark_color(color: Option<TabColor>) -> Hsla {
-    color
-        .map(TabColor::paint)
-        .unwrap_or_else(theme::status_online)
-}
 
 fn tint(color: Hsla, alpha: f32) -> Hsla {
     Hsla { a: alpha, ..color }
 }
 
-fn color_dot(color: Hsla) -> gpui::Div {
-    div().size(px(8.)).flex_none().rounded_full().bg(color)
-}
 
 /// Which tab is active after the one at `closed` is removed, leaving
 /// `remaining` tabs. The active shell stays active; closing it moves to the
@@ -372,30 +367,6 @@ struct DraggedTab {
     ix: usize,
 }
 
-struct TabDragGhost {
-    label: SharedString,
-    mark: Hsla,
-}
-
-impl Render for TabDragGhost {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        h_flex()
-            .h(px(26.))
-            .px(px(8.))
-            .gap(px(6.))
-            .items_center()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(theme::border_focused())
-            .bg(cx.theme().popover)
-            .shadow_md()
-            .opacity(0.2)
-            .text_size(px(12.5))
-            .text_color(cx.theme().foreground)
-            .child(color_dot(self.mark))
-            .child(self.label.clone())
-    }
-}
 
 impl ServerSession {
     /// The shell the keyboard goes to: the active tab of the cell last clicked.
@@ -408,10 +379,6 @@ impl ServerSession {
         self.shown(self.current_pane())
     }
 
-    /// More than one cell is on screen.
-    pub(crate) fn layout_has_split(&self) -> bool {
-        !matches!(self.layout, LayoutNode::Pane(_))
-    }
 
     fn current_pane(&self) -> usize {
         if layout_contains(&self.layout, self.focused_pane) {
@@ -430,12 +397,6 @@ impl ServerSession {
         }
     }
 
-    fn pane_tabs(&self, pane: usize) -> Vec<usize> {
-        self.panes
-            .get(pane)
-            .map(|pane| pane.tabs.clone())
-            .unwrap_or_default()
-    }
 
     fn pane_for(&self, ix: usize) -> Option<usize> {
         self.panes.iter().position(|pane| pane.tabs.contains(&ix))
@@ -941,12 +902,54 @@ impl ServerSession {
             .unwrap_or((None, None, None))
     }
 
-    fn default_tab_label(&self, ix: usize, cx: &App) -> String {
-        let file = self
-            .terminals
-            .get(ix)
-            .and_then(|terminal| terminal.read(cx).edited_file.clone());
-        tab_label(ix, self.terminals.len() == 1, None, file.as_deref())
+    fn default_tab_label(&self, ix: usize, _cx: &App) -> String {
+        tab_label(self.conn_info.display_name(), ix, None)
+    }
+
+    pub(crate) fn shell_count(&self) -> usize {
+        self.terminals.len()
+    }
+
+    pub(crate) fn focused_shell(&self) -> Option<usize> {
+        self.focused_index()
+    }
+
+    pub(crate) fn shell_tab_label(&self, ix: usize, cx: &App) -> String {
+        let (title, _, _) = self.tab_meta(ix, cx);
+        tab_label(self.conn_info.display_name(), ix, title.as_deref())
+    }
+
+    pub(crate) fn shell_tab_color(&self, ix: usize, cx: &App) -> Option<TabColor> {
+        self.tab_meta(ix, cx).1
+    }
+
+    pub(crate) fn shell_tab_tooltip(&self, ix: usize, cx: &App) -> Option<String> {
+        let (title, _, file) = self.tab_meta(ix, cx);
+        let label = tab_label(self.conn_info.display_name(), ix, title.as_deref());
+        tab_tooltip(&label, title.as_deref(), file.as_deref())
+    }
+
+    pub(crate) fn reorder_shell_tab(
+        &mut self,
+        ix: usize,
+        before: Option<usize>,
+        after: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.pane_for(ix).unwrap_or_else(|| self.current_pane());
+        self.move_into_pane(ix, pane, before, after, cx);
+    }
+
+    pub(crate) fn placeholder_tab_label(&self) -> String {
+        tab_label(self.conn_info.display_name(), 0, None)
+    }
+
+    pub(crate) fn can_add_shell(&self) -> bool {
+        self.can_open_terminal()
+    }
+
+    pub(crate) fn request_tab_menu(&mut self, ix: usize, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.open_tab_menu(ix, position, cx);
     }
 
     fn open_tab_menu(&mut self, ix: usize, position: Point<Pixels>, cx: &mut Context<Self>) {
@@ -1216,15 +1219,9 @@ impl ServerSession {
     /// The name on the terminal tab that has the keyboard.
     pub(crate) fn active_tab_label(&self, cx: &App) -> String {
         let Some(ix) = self.focused_index() else {
-            return "Terminal".to_string();
+            return self.placeholder_tab_label();
         };
-        let (title, _, file) = self.tab_meta(ix, cx);
-        tab_label(
-            ix,
-            self.terminals.len() == 1,
-            title.as_deref(),
-            file.as_deref(),
-        )
+        self.shell_tab_label(ix, cx)
     }
 
     /// Show the agent. A non-empty `text` is attached as the terminal
@@ -1327,115 +1324,6 @@ impl ServerSession {
         }
     }
 
-    /// One "Terminal" tab, or "Term 1", "Term 2" once there are several
-    /// shells, and the "+" button. The docked pane uses the same strip.
-    pub(crate) fn render_terminal_tabs(&self, cx: &Context<Self>) -> AnyElement {
-        self.render_pane_tabs(self.current_pane(), cx)
-    }
-
-    fn render_pane_tabs(&self, pane: usize, cx: &Context<Self>) -> AnyElement {
-        // Scrolls sideways once the names no longer fit the session.
-        let mut strip = h_flex()
-            .id(("terminal-tab-strip", pane))
-            .min_w_0()
-            .overflow_x_scroll()
-            .gap(px(2.))
-            .items_center();
-        // The file panes are a face of this connection, not a tab of their
-        // own, so they sit first in the strip that switches faces.
-        if let Some(chip) = self.render_sftp_chip(pane, cx) {
-            strip = strip.child(chip);
-        }
-        let indices = self.pane_tabs(pane);
-        if indices.len() > 1 {
-            strip = strip.child(terminal_icon(theme::status_online()).ml(px(4.)).mr(px(2.)));
-            for ix in indices {
-                strip = strip.child(self.render_terminal_tab(ix, pane, cx));
-            }
-        } else if let Some(ix) = indices.first().copied() {
-            strip = strip.child(self.render_single_tab(ix, pane, cx));
-        }
-        // A drop on the strip itself, not on a tab, puts the dragged tab at
-        // the end of this cell's list.
-        if self.terminals.len() >= 2 {
-            strip = strip
-                .on_drag_move(
-                    cx.listener(|this, event: &DragMoveEvent<DraggedTab>, _, cx| {
-                        // Every strip hears every move. Only the one under the
-                        // pointer may clear an edge, or a later cell wipes the
-                        // band the pointer is actually on.
-                        if !bounds_contain(event.bounds, event.event.position) {
-                            return;
-                        }
-                        if this.dock_hover.take().is_some() {
-                            cx.notify();
-                        }
-                    }),
-                )
-                .drag_over::<DraggedTab>(|style, _, _, _| style.bg(theme::accent_soft()))
-                .on_drop(cx.listener(move |this, tab: &DraggedTab, _, cx| {
-                    this.move_into_pane(tab.ix, pane, None, false, cx);
-                }));
-        }
-        if self.can_open_terminal() {
-            strip = strip.child(
-                header_button(("terminal-pane-add", pane), cx)
-                    // The strip scrolls and would clip a corner badge, so
-                    // the key takes the place of the "+" instead. Only the
-                    // first cell shows it.
-                    .map(|el| {
-                        if pane == 0 && hints::is_shown(cx) {
-                            el.child(hints::badge(hints::NEW_TERMINAL))
-                        } else {
-                            el.child(Icon::new(IconName::Plus).size(px(12.)))
-                        }
-                    })
-                    .tooltip(|window, cx| {
-                        Tooltip::new(format!("New terminal ({NEW_TERMINAL_SHORTCUT})"))
-                            .build(window, cx)
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.focused_pane = pane;
-                        this.open_extra_terminal(cx);
-                    })),
-            );
-        }
-        strip.into_any_element()
-    }
-
-    /// The SFTP chip: the file panes are the other face of this connection.
-    /// Only a connection that has files offers it, and only in the first cell,
-    /// since there is one browser per session rather than one per shell. A
-    /// host with no shell keeps the files in front and gets no chip: switching
-    /// away would leave "did not open a shell" and no way back.
-    fn render_sftp_chip(&self, pane: usize, cx: &Context<Self>) -> Option<AnyElement> {
-        if pane != 0 || !self.has_files() || self.disconnected.is_some() {
-            return None;
-        }
-        if self.active_terminal().is_none() {
-            return None;
-        }
-        let is_active = self.shows_files();
-        let is_split = self.layout_has_split();
-        let mut chip = header_button("session-sftp-chip", cx)
-            .gap(px(4.))
-            .child(Icon::empty().path("icons/folder-open.svg").size(px(14.)))
-            .child(div().child("SFTP"))
-            .tooltip(|window, cx| Tooltip::new("Files on this host").build(window, cx))
-            .on_click(cx.listener(|this, _, window, cx| this.toggle_files_face(window, cx)));
-        if is_active {
-            chip = chip
-                .bg(theme::element())
-                .text_color(cx.theme().foreground)
-                .font_semibold();
-        }
-        // In a split grid each cell carries its own strip, and only the first
-        // cell's chip is real, so the rest say why they have none.
-        if is_split && pane != 0 {
-            return None;
-        }
-        Some(chip.into_any_element())
-    }
 
     /// Show the file panes, or the terminal if they are already in front. The
     /// keys follow the face, so the terminal is ready to type in when it
@@ -1456,235 +1344,6 @@ impl ServerSession {
                 window.focus(&terminal.read(cx).focus_handle(cx), cx);
             }
         }
-        cx.notify();
-    }
-
-    fn render_terminal_tab(&self, ix: usize, pane: usize, cx: &Context<Self>) -> AnyElement {
-        let is_active = self.is_sftp_hidden && self.shown(pane) == Some(ix);
-        let alone = self.pane_tabs(pane).len() == 1;
-        let fg = cx.theme().foreground;
-        let close = div()
-            .id(("terminal-tab-close", ix))
-            .px(px(2.))
-            .rounded(px(3.))
-            .text_color(theme::text_dim())
-            .hover(move |s| s.bg(theme::element_hover()).text_color(fg))
-            // Mouse-down, not click: it must not reach the tab under it, which
-            // would activate the tab being closed.
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.close_terminal(ix, cx);
-                }),
-            )
-            .child("\u{00D7}");
-
-        let (title, color, file) = self.tab_meta(ix, cx);
-        let label = tab_label(
-            ix,
-            self.terminals.len() == 1,
-            title.as_deref(),
-            file.as_deref(),
-        );
-        let tip = tab_tooltip(title.as_deref(), file.as_deref());
-
-        let tab = header_button(("terminal-tab", ix), cx)
-            .gap(px(4.))
-            .when_some(tip, |el, tip| {
-                el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            })
-            .when(is_active, |el| {
-                el.text_color(cx.theme().foreground).font_semibold()
-            })
-            .when(is_active && color.is_none(), |el| el.bg(theme::element()))
-            .when_some(color, |el, color| {
-                let paint = color.paint();
-                el.bg(tint(paint, if is_active { 0.32 } else { 0.16 }))
-                    // One shell carries the colour on its icon. Several shells
-                    // share one icon, so each tab gets a dot.
-                    .when(!alone, |el| el.child(color_dot(paint)))
-            })
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    this.open_tab_menu(ix, event.position, cx);
-                }),
-            )
-            .on_click(cx.listener(move |this, _, _, cx| this.activate_terminal(ix, cx)))
-            .on_aux_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                if event.is_middle_click() {
-                    cx.stop_propagation();
-                    this.close_terminal(ix, cx);
-                }
-            }))
-            .when(alone, |el| el.child(terminal_icon(mark_color(color))))
-            .child(div().max_w(px(140.)).truncate().child(label.clone()))
-            .when(self.terminals.len() > 1, |el| el.child(close));
-        self.with_tab_drop(
-            self.with_tab_drag(tab, ix, label.into(), mark_color(color), cx),
-            ix,
-            pane,
-            cx,
-        )
-        .into_any_element()
-    }
-
-    /// The one chip shown when a pane has a single shell. It can still be
-    /// dragged once another shell is open.
-    fn render_single_tab(&self, ix: usize, pane: usize, cx: &Context<Self>) -> AnyElement {
-        let (title, color, file) = self.tab_meta(ix, cx);
-        let label = tab_label(
-            ix,
-            self.terminals.len() == 1,
-            title.as_deref(),
-            file.as_deref(),
-        );
-        let tip = tab_tooltip(title.as_deref(), file.as_deref());
-        let mark = mark_color(color);
-        let fg = cx.theme().foreground;
-        let can_close = self.terminals.len() > 1;
-        let close = can_close.then(|| {
-            div()
-                .id(("terminal-tab-close", ix))
-                .px(px(2.))
-                .rounded(px(3.))
-                .text_color(theme::text_dim())
-                .hover(move |s| s.bg(theme::element_hover()).text_color(fg))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.close_terminal(ix, cx);
-                    }),
-                )
-                .child("\u{00D7}")
-        });
-        let live = self.is_sftp_hidden;
-        let tab = h_flex()
-            .id(("terminal-single-tab", pane))
-            .h(px(26.))
-            .px(px(9.))
-            .gap(px(6.))
-            .items_center()
-            .rounded(px(6.))
-            .when(live, |el| {
-                el.bg(color
-                    .map(|color| tint(color.paint(), 0.34))
-                    .unwrap_or_else(theme::element))
-            })
-            .text_size(px(12.5))
-            .text_color(if live {
-                cx.theme().foreground
-            } else {
-                cx.theme().muted_foreground
-            })
-            .child(terminal_icon(mark))
-            .child(div().max_w(px(140.)).truncate().child(label.clone()))
-            .children(close)
-            .when_some(tip, |el, tip| {
-                el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            })
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    this.open_tab_menu(ix, event.position, cx);
-                }),
-            )
-            .on_click(cx.listener(move |this, _, _, cx| this.activate_terminal(ix, cx)))
-            .on_aux_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                if event.is_middle_click() {
-                    cx.stop_propagation();
-                    this.close_terminal(ix, cx);
-                }
-            }));
-        self.with_tab_drop(
-            self.with_tab_drag(tab, ix, label.into(), mark, cx),
-            ix,
-            pane,
-            cx,
-        )
-        .into_any_element()
-    }
-
-    fn with_tab_drag(
-        &self,
-        el: gpui::Stateful<gpui::Div>,
-        ix: usize,
-        label: SharedString,
-        mark: Hsla,
-        cx: &Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        if self.terminals.len() < 2 {
-            return el;
-        }
-        let session = cx.entity().downgrade();
-        el.on_drag(DraggedTab { ix }, move |tab, _, _, cx| {
-            let ix = tab.ix;
-            session
-                .update(cx, |this, cx| {
-                    this.dragging_tab = Some(ix);
-                    this.dock_hover = None;
-                    this.tab_slot = None;
-                    this.terminal_tab_menu = None;
-                    cx.notify();
-                })
-                .ok();
-            cx.new(|_| TabDragGhost {
-                label: label.clone(),
-                mark,
-            })
-        })
-    }
-
-    /// Drop target for a shell tab: the left half inserts before it, the
-    /// right half after it. A line shows which side.
-    fn with_tab_drop(
-        &self,
-        el: gpui::Stateful<gpui::Div>,
-        ix: usize,
-        pane: usize,
-        cx: &Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let before = self.tab_slot == Some((ix, false));
-        let after = self.tab_slot == Some((ix, true));
-        el.relative()
-            .when(self.dragging_tab == Some(ix), |el| el.opacity(0.2))
-            .when(before, |el| el.child(tab_insert_mark(true)))
-            .when(after, |el| el.child(tab_insert_mark(false)))
-            .on_drag_move(
-                cx.listener(move |this, event: &DragMoveEvent<DraggedTab>, _, cx| {
-                    this.track_tab_slot(ix, event.bounds, event.event.position, cx);
-                }),
-            )
-            .on_drop(cx.listener(move |this, dragged: &DraggedTab, _, cx| {
-                let after = this.tab_slot.is_some_and(|(id, after)| id == ix && after);
-                this.move_into_pane(dragged.ix, pane, Some(ix), after, cx);
-            }))
-    }
-
-    fn track_tab_slot(
-        &mut self,
-        ix: usize,
-        bounds: Bounds<Pixels>,
-        point: Point<Pixels>,
-        cx: &mut Context<Self>,
-    ) {
-        if !bounds_contain(bounds, point) {
-            if self.tab_slot.is_some_and(|(id, _)| id == ix) {
-                self.tab_slot = None;
-                cx.notify();
-            }
-            return;
-        }
-        let after = point.x >= bounds.center().x;
-        if self.tab_slot == Some((ix, after)) {
-            return;
-        }
-        self.tab_slot = Some((ix, after));
-        self.dock_hover = None;
         cx.notify();
     }
 
@@ -1741,17 +1400,11 @@ impl ServerSession {
     pub(crate) fn render_terminal_block(&self, cx: &Context<Self>) -> AnyElement {
         let layout = self.layout.clone();
         let grid = self.render_layout_node(&layout, cx);
-        let menu = if self.layout_has_split() {
-            self.render_terminal_tab_menu(cx)
-        } else {
-            None
-        };
         div()
             .relative()
             .size_full()
             .overflow_hidden()
             .child(grid)
-            .children(menu)
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _, cx| {
@@ -1781,29 +1434,15 @@ impl ServerSession {
         }
     }
 
-    /// One cell: its strip, when the grid has more than one, and its shell.
+    /// One cell and its shell. The numbered tabs live on the workspace row.
     fn render_one_pane(&self, pane: usize, cx: &Context<Self>) -> AnyElement {
         let view = self
             .shown(pane)
             .and_then(|ix| self.terminals.get(ix))
             .cloned();
-        let show_tabs = self.layout_has_split();
         v_flex()
             .size_full()
             .overflow_hidden()
-            .when(show_tabs, |el| {
-                el.child(
-                    h_flex()
-                        .h(px(38.))
-                        .flex_none()
-                        .min_w_0()
-                        .px(px(8.))
-                        .items_center()
-                        .border_b_1()
-                        .border_color(theme::border())
-                        .child(self.render_pane_tabs(pane, cx)),
-                )
-            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -1821,22 +1460,6 @@ impl ServerSession {
             .into_any_element()
     }
 
-    /// The strip above the session when the grid is a single cell. A split
-    /// grid draws each cell's strip inside that cell instead.
-    pub(crate) fn render_session_tabs(&self, cx: &Context<Self>) -> AnyElement {
-        let tab_menu = self.render_terminal_tab_menu(cx);
-        h_flex()
-            .h(px(38.))
-            .flex_none()
-            .min_w_0()
-            .px(px(8.))
-            .items_center()
-            .border_b_1()
-            .border_color(theme::border())
-            .child(self.render_terminal_tabs(cx))
-            .children(tab_menu)
-            .into_any_element()
-    }
 
     /// The shell, with dock bands over it while a tab is dragged. The tab
     /// strip stays above this, so a drop there puts the tab back in the row.
@@ -2041,12 +1664,6 @@ impl ServerSession {
     }
 }
 
-fn terminal_icon(color: Hsla) -> Icon {
-    Icon::empty()
-        .path("icons/square-terminal.svg")
-        .size(px(14.))
-        .text_color(color)
-}
 
 /// A small flat button sized for the session and terminal headers.
 pub(crate) fn header_button(
@@ -2105,19 +1722,26 @@ mod tests {
     }
 
     #[test]
-    fn a_custom_name_replaces_the_number_and_the_file() {
-        assert_eq!(tab_label(0, true, Some("logs"), None), "logs");
-        assert_eq!(tab_label(1, false, None, None), "Term 2");
-        assert_eq!(tab_label(0, true, None, None), "Terminal");
-        assert_eq!(tab_label(0, true, None, Some("/var/log/syslog")), "syslog");
-        assert_eq!(
-            tab_label(2, false, None, Some("/var/log/syslog")),
-            "Term 3 syslog"
-        );
-        assert_eq!(
-            tab_label(2, false, Some("logs"), Some("/var/log/syslog")),
-            "logs"
-        );
+    fn a_custom_name_replaces_the_numbered_connection_name() {
+        assert_eq!(tab_label("mac@mac", 0, Some("logs")), "logs");
+        assert_eq!(tab_label("mac@mac", 0, None), "mac@mac - 1");
+        assert_eq!(tab_label("mac@mac", 1, None), "mac@mac - 2");
+        assert_eq!(tab_label("mac@mac", 2, None), "mac@mac - 3");
+        assert_eq!(local_tab_label(0, None), "Local - 1");
+        assert_eq!(local_tab_label(1, None), "Local - 2");
+    }
+
+    #[test]
+    fn extra_shells_keep_the_connection_name_and_the_next_number() {
+        assert_eq!(tab_label("prod-web", 0, None), "prod-web - 1");
+        assert_eq!(tab_label("prod-web", 1, None), "prod-web - 2");
+    }
+
+    #[test]
+    fn closing_the_last_shell_closes_the_connection() {
+        assert!(close_last_shell_closes_connection(0));
+        assert!(close_last_shell_closes_connection(1));
+        assert!(!close_last_shell_closes_connection(2));
     }
 
     #[test]
@@ -2129,24 +1753,24 @@ mod tests {
             clean_tab_title(&"a".repeat(100)).unwrap().chars().count(),
             80
         );
-        assert_eq!(stored_tab_title("Terminal", "Terminal"), None);
+        assert_eq!(stored_tab_title("mac@mac - 1", "mac@mac - 1"), None);
         assert_eq!(
-            stored_tab_title("logs", "Terminal"),
+            stored_tab_title("logs", "mac@mac - 1"),
             Some("logs".to_string())
         );
-        assert_eq!(stored_tab_title("  ", "Terminal"), None);
+        assert_eq!(stored_tab_title("  ", "mac@mac - 1"), None);
     }
 
     #[test]
     fn the_tooltip_keeps_the_path_when_the_tab_was_renamed() {
         assert_eq!(
-            tab_tooltip(Some("logs"), Some("/var/log/syslog")),
+            tab_tooltip("logs", Some("logs"), Some("/var/log/syslog")),
             Some("logs — /var/log/syslog".to_string())
         );
-        assert_eq!(tab_tooltip(Some("logs"), None), None);
+        assert_eq!(tab_tooltip("logs", Some("logs"), None), None);
         assert_eq!(
-            tab_tooltip(None, Some("/var/log/syslog")),
-            Some("/var/log/syslog".to_string())
+            tab_tooltip("mac@mac - 1", None, Some("/var/log/syslog")),
+            Some("mac@mac - 1 — /var/log/syslog".to_string())
         );
     }
 

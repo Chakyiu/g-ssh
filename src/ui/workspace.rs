@@ -1,29 +1,32 @@
-//! Tabs for open connections and the shell on this computer. Each tab is one
-//! host's terminal, its SFTP browser, or the local shell. A middle-click
-//! closes the tab. Dropping a tab on another tab reorders the strip. Dropping
-//! it on an edge splits that cell, so two different connections can sit side
-//! by side.
+//! One row of numbered shell tabs for open connections and the local shell.
+//! A connection's first shell is "{connection} - 1". A middle-click closes
+//! that shell, or the connection when it is the last shell. Dropping a tab
+//! on another tab reorders the strip. Dropping it on an edge splits that
+//! cell, so two different connections can sit side by side.
 
 use crate::ui::scale::px;
 use gpui::prelude::*;
 use gpui::{
     div, relative, AnyElement, App, Bounds, ClickEvent, Context, DragMoveEvent, Entity,
-    EventEmitter, Hsla, MouseButton, Pixels, Point, SharedString, Window,
+    EventEmitter, Hsla, MouseButton, MouseDownEvent, Pixels, Point, SharedString, Window,
 };
 
 use gpui_component::{
     h_flex,
     resizable::{h_resizable, resizable_panel, v_resizable, ResizableState},
-    v_flex, ActiveTheme as _, Icon, StyledExt as _,
+    tooltip::Tooltip,
+    v_flex, ActiveTheme as _, Icon, IconName, StyledExt as _,
 };
 
 use crate::theme;
+use crate::ui::hints;
 use crate::ui::local::LocalTerminal;
 use crate::ui::session::{DockEdge, LayoutNode, ServerSession, TermPane};
 use crate::ui::terminal::tabs::{
-    bounds_contain, collapse_layout, dock_edge_at, first_pane, layout_contains, replace_leaf,
-    tab_insert_index, tab_insert_mark,
+    bounds_contain, close_last_shell_closes_connection, collapse_layout, dock_edge_at, first_pane,
+    layout_contains, replace_leaf, tab_insert_index, tab_insert_mark, NEW_TERMINAL_SHORTCUT,
 };
+use crate::ui::terminal::view::TabColor;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WorkKind {
@@ -109,8 +112,9 @@ pub(crate) struct Workspace {
     next_split_id: u64,
     dragging: Option<usize>,
     hover: Option<(usize, DockEdge)>,
-    /// The tab under the pointer, and whether the drop lands on its right half.
-    tab_slot: Option<(usize, bool)>,
+    /// The tab under the pointer: connection doc, shell index, and whether
+    /// the drop lands on its right half.
+    tab_slot: Option<(usize, usize, bool)>,
     show_hosts: bool,
 }
 
@@ -174,6 +178,7 @@ impl Workspace {
             return;
         }
         let surface = cx.new(|cx| SurfaceView::new(session.clone(), cx));
+        cx.observe(&session, |_, _, cx| cx.notify()).detach();
         let ix = self.docs.len();
         self.docs.push(WorkDoc {
             body: WorkBody::Session {
@@ -201,6 +206,7 @@ impl Workspace {
             self.activate_doc(ix, cx);
             return;
         }
+        cx.observe(&local, |_, _, cx| cx.notify()).detach();
         let ix = self.docs.len();
         self.docs.push(WorkDoc {
             body: WorkBody::Local(local),
@@ -282,6 +288,7 @@ impl Workspace {
             }
             *session = new.clone();
             surface.update(cx, |view, cx| view.retarget(new.clone(), cx));
+            cx.observe(&new, |_, _, cx| cx.notify()).detach();
             replaced = true;
         }
         if replaced {
@@ -569,18 +576,6 @@ impl Workspace {
         self.emit_activated(ix, cx);
         cx.notify();
     }
-
-    /// The name on a tab. A connection keeps one tab whichever face of it is
-    /// in front, so the name never gains or loses the "SFTP" suffix.
-    fn doc_label(&self, ix: usize, cx: &App) -> String {
-        match self.docs.get(ix).map(|doc| &doc.body) {
-            Some(WorkBody::Local(_)) => "Local".to_string(),
-            Some(WorkBody::Session { session, .. }) => {
-                session.read(cx).conn_info.display_name().to_string()
-            }
-            None => String::new(),
-        }
-    }
 }
 
 fn walk_docs(node: &LayoutNode, panes: &[TermPane], out: &mut Vec<usize>) {
@@ -600,6 +595,13 @@ fn walk_docs(node: &LayoutNode, panes: &[TermPane], out: &mut Vec<usize>) {
 #[derive(Clone)]
 struct DraggedDoc {
     ix: usize,
+    shell: usize,
+}
+
+#[derive(Clone, Copy)]
+struct StripTab {
+    doc: usize,
+    shell: usize,
 }
 
 struct DocGhost {
@@ -623,13 +625,49 @@ impl Render for DocGhost {
 }
 
 impl Workspace {
-    fn render_strip(&self, pane: usize, cx: &mut Context<Self>) -> AnyElement {
-        let tabs = self
+    fn strip_tabs(&self, pane: usize, cx: &App) -> Vec<StripTab> {
+        let docs = self
             .panes
             .get(pane)
             .map(|p| p.tabs.clone())
             .unwrap_or_default();
-        let active = self.shown(pane);
+        let mut tabs = Vec::new();
+        for doc in docs {
+            let shells = self.shell_count(doc, cx).max(1);
+            for shell in 0..shells {
+                tabs.push(StripTab { doc, shell });
+            }
+        }
+        tabs
+    }
+
+    fn shell_count(&self, doc: usize, cx: &App) -> usize {
+        match self.docs.get(doc).map(|doc| &doc.body) {
+            Some(WorkBody::Local(local)) => local.read(cx).shell_count(),
+            Some(WorkBody::Session { session, .. }) => session.read(cx).shell_count(),
+            None => 0,
+        }
+    }
+
+    fn strip_tab_active(&self, pane: usize, tab: StripTab, cx: &App) -> bool {
+        if self.shown(pane) != Some(tab.doc) {
+            return false;
+        }
+        match self.docs.get(tab.doc).map(|doc| &doc.body) {
+            Some(WorkBody::Local(local)) => local.read(cx).active_index() == tab.shell,
+            Some(WorkBody::Session { session, .. }) => {
+                let session = session.read(cx);
+                session.shell_count() == 0
+                    || session.focused_shell() == Some(tab.shell)
+                    || (session.focused_shell().is_none() && tab.shell == 0)
+            }
+            None => false,
+        }
+    }
+
+    fn render_strip(&self, pane: usize, cx: &mut Context<Self>) -> AnyElement {
+        let tabs = self.strip_tabs(pane, cx);
+        let tab_count = tabs.len();
         let mut strip = h_flex()
             .id(("work-strip", pane))
             .flex_1()
@@ -638,10 +676,12 @@ impl Workspace {
             .gap(px(2.))
             .items_center()
             .overflow_x_scroll();
-        for ix in tabs {
-            strip = strip.child(self.render_tab(ix, pane, active == Some(ix), cx));
+        for tab in tabs {
+            let active = self.strip_tab_active(pane, tab, cx);
+            strip = strip.child(self.render_tab(tab, pane, active, tab_count, cx));
         }
-        if self.docs.len() >= 2 {
+        strip = strip.child(self.render_add_shell(pane, cx));
+        if tab_count >= 2 || self.docs.len() >= 2 {
             strip = strip
                 .on_drag_move(
                     cx.listener(|this, event: &DragMoveEvent<DraggedDoc>, _, cx| {
@@ -666,6 +706,118 @@ impl Workspace {
             .child(strip)
             .child(self.render_pane_controls(pane, cx))
             .into_any_element()
+    }
+
+    fn render_add_shell(&self, pane: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(ix) = self.shown(pane) else {
+            return div().into_any_element();
+        };
+        let Some(doc) = self.docs.get(ix) else {
+            return div().into_any_element();
+        };
+        let can_add = match &doc.body {
+            WorkBody::Local(local) => local.read(cx).can_add_shell(),
+            WorkBody::Session { session, .. } => session.read(cx).can_add_shell(),
+        };
+        if !can_add {
+            return div().into_any_element();
+        }
+        let show_hint = hints::is_shown(cx);
+        h_flex()
+            .id(("work-add-shell", pane))
+            .h(px(26.))
+            .px(px(6.))
+            .items_center()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .text_color(cx.theme().muted_foreground)
+            .hover(|s| s.bg(theme::field()))
+            .when(show_hint, |el| el.child(hints::badge(hints::NEW_TERMINAL)))
+            .when(!show_hint, |el| {
+                el.child(Icon::new(IconName::Plus).size(px(12.)))
+            })
+            .tooltip(|window, cx| {
+                Tooltip::new(format!("New terminal ({NEW_TERMINAL_SHORTCUT})")).build(window, cx)
+            })
+            .on_click(cx.listener(move |this, _, _, cx| this.open_extra_shell(ix, cx)))
+            .into_any_element()
+    }
+
+    fn open_extra_shell(&mut self, doc: usize, cx: &mut Context<Self>) {
+        let Some(body) = self.docs.get(doc).map(|doc| match &doc.body {
+            WorkBody::Local(local) => WorkBody::Local(local.clone()),
+            WorkBody::Session {
+                session,
+                kind,
+                surface,
+            } => WorkBody::Session {
+                session: session.clone(),
+                kind: *kind,
+                surface: surface.clone(),
+            },
+        }) else {
+            return;
+        };
+        match body {
+            WorkBody::Local(local) => local.update(cx, |local, cx| local.open_shell(cx)),
+            WorkBody::Session { session, .. } => {
+                session.update(cx, |session, cx| session.open_extra_terminal(cx));
+            }
+        }
+    }
+
+    fn activate_shell_tab(&mut self, tab: StripTab, cx: &mut Context<Self>) {
+        self.activate_doc(tab.doc, cx);
+        match self.docs.get(tab.doc).map(|doc| match &doc.body {
+            WorkBody::Local(local) => WorkBody::Local(local.clone()),
+            WorkBody::Session {
+                session,
+                kind,
+                surface,
+            } => WorkBody::Session {
+                session: session.clone(),
+                kind: *kind,
+                surface: surface.clone(),
+            },
+        }) {
+            Some(WorkBody::Local(local)) => {
+                local.update(cx, |local, cx| local.activate_shell(tab.shell, cx));
+            }
+            Some(WorkBody::Session { session, .. }) => {
+                if session.read(cx).shell_count() > 0 {
+                    session.update(cx, |session, cx| session.activate_terminal(tab.shell, cx));
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn close_shell_tab(&mut self, tab: StripTab, cx: &mut Context<Self>) {
+        let count = self.shell_count(tab.doc, cx);
+        if close_last_shell_closes_connection(count) {
+            self.close_doc(tab.doc, true, cx);
+            return;
+        }
+        match self.docs.get(tab.doc).map(|doc| match &doc.body {
+            WorkBody::Local(local) => WorkBody::Local(local.clone()),
+            WorkBody::Session {
+                session,
+                kind,
+                surface,
+            } => WorkBody::Session {
+                session: session.clone(),
+                kind: *kind,
+                surface: surface.clone(),
+            },
+        }) {
+            Some(WorkBody::Local(local)) => {
+                local.update(cx, |local, cx| local.close_shell_at(tab.shell, cx));
+            }
+            Some(WorkBody::Session { session, .. }) => {
+                session.update(cx, |session, cx| session.close_terminal(tab.shell, cx));
+            }
+            None => {}
+        }
     }
 
     /// Agent and inspector toggles, on the tab row of whatever is in front.
@@ -707,42 +859,54 @@ impl Workspace {
         }
     }
 
-    fn render_tab(&self, ix: usize, pane: usize, active: bool, cx: &Context<Self>) -> AnyElement {
-        let label = self.doc_label(ix, cx);
-        let icon = match self.docs.get(ix).map(|doc| &doc.body) {
-            Some(WorkBody::Local(_)) => "icons/laptop.svg",
-            Some(WorkBody::Session { session, .. }) => {
-                // A connection with files open on screen reads as a folder.
-                if session.read(cx).shows_files() {
-                    "icons/folder-open.svg"
-                } else {
-                    "icons/square-terminal.svg"
-                }
-            }
-            None => "icons/square-terminal.svg",
-        };
+    fn render_tab(
+        &self,
+        tab: StripTab,
+        pane: usize,
+        active: bool,
+        tab_count: usize,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let ix = tab.doc;
+        let (icon, label, color, tip) = self.shell_tab_look(tab, cx);
         let ghost = SharedString::from(label.clone());
-        let session = cx.entity().downgrade();
+        let workspace = cx.entity().downgrade();
         let fg = cx.theme().foreground;
-        let before = self.tab_slot == Some((ix, false));
-        let after = self.tab_slot == Some((ix, true));
+        let before = self.tab_slot == Some((tab.doc, tab.shell, false));
+        let after = self.tab_slot == Some((tab.doc, tab.shell, true));
         h_flex()
-            .id(("work-tab", ix))
+            .id(("work-tab", tab.doc * 16 + tab.shell))
             .relative()
             .h(px(26.))
             .px(px(8.))
             .gap(px(6.))
             .items_center()
             .rounded(px(6.))
-            .when(active, |el| el.bg(theme::element()).text_color(fg))
+            .when(active && color.is_none(), |el| {
+                el.bg(theme::element()).text_color(fg)
+            })
+            .when(active && color.is_some(), |el| el.text_color(fg))
             .when(!active, |el| {
                 el.text_color(cx.theme().muted_foreground)
                     .hover(|s| s.bg(theme::field()))
             })
+            .when_some(color, |el, color| {
+                let paint = color.paint();
+                el.bg(tint(paint, if active { 0.32 } else { 0.16 }))
+                    .child(
+                        div()
+                            .size(px(8.))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(paint),
+                    )
+            })
             .when(before, |el| el.child(tab_insert_mark(true)))
             .when(after, |el| el.child(tab_insert_mark(false)))
             .cursor_pointer()
-            .child(Icon::empty().path(icon).size(px(14.)))
+            .when(color.is_none(), |el| {
+                el.child(Icon::empty().path(icon).size(px(14.)))
+            })
             .child(
                 div()
                     .max_w(px(160.))
@@ -750,9 +914,12 @@ impl Workspace {
                     .text_size(px(12.5))
                     .child(label),
             )
+            .when_some(tip, |el, tip| {
+                el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            })
             .child(
                 div()
-                    .id(("work-tab-close", ix))
+                    .id(("work-tab-close", tab.doc * 16 + tab.shell))
                     .px(px(2.))
                     .rounded(px(3.))
                     .text_color(theme::text_dim())
@@ -761,65 +928,177 @@ impl Workspace {
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.close_doc(ix, true, cx);
+                            this.close_shell_tab(tab, cx);
                         }),
                     )
                     .child("\u{00D7}"),
             )
-            .on_click(cx.listener(move |this, _, _, cx| this.activate_doc(ix, cx)))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_shell_tab_menu(tab, event.position, cx);
+                }),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| this.activate_shell_tab(tab, cx)))
             .on_aux_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                 if event.is_middle_click() {
                     cx.stop_propagation();
-                    this.close_doc(ix, true, cx);
+                    this.close_shell_tab(tab, cx);
                 }
             }))
-            .when(self.docs.len() >= 2, |el| {
-                el.on_drag(DraggedDoc { ix }, move |doc, _, _, cx| {
-                    let ix = doc.ix;
-                    session
-                        .update(cx, |this, cx| {
-                            this.dragging = Some(ix);
-                            this.hover = None;
-                            this.tab_slot = None;
-                            cx.notify();
+            .when(tab_count >= 2, |el| {
+                el.on_drag(
+                    DraggedDoc {
+                        ix,
+                        shell: tab.shell,
+                    },
+                    move |doc, _, _, cx| {
+                        let ix = doc.ix;
+                        workspace
+                            .update(cx, |this, cx| {
+                                this.dragging = Some(ix);
+                                this.hover = None;
+                                this.tab_slot = None;
+                                cx.notify();
+                            })
+                            .ok();
+                        cx.new(|_| DocGhost {
+                            label: ghost.clone(),
                         })
-                        .ok();
-                    cx.new(|_| DocGhost {
-                        label: ghost.clone(),
-                    })
-                })
+                    },
+                )
                 .on_drag_move(
                     cx.listener(move |this, event: &DragMoveEvent<DraggedDoc>, _, cx| {
-                        this.track_tab_slot(ix, event.bounds, event.event.position, cx);
+                        this.track_tab_slot(tab, event.bounds, event.event.position, cx);
                     }),
                 )
                 .on_drop(cx.listener(move |this, doc: &DraggedDoc, _, cx| {
-                    let after = this.tab_slot.is_some_and(|(id, after)| id == ix && after);
-                    this.move_into(doc.ix, pane, Some((ix, after)), cx);
+                    this.drop_shell_tab(doc, tab, pane, cx);
                 }))
             })
             .into_any_element()
     }
 
+    fn shell_tab_look(
+        &self,
+        tab: StripTab,
+        cx: &App,
+    ) -> (&'static str, String, Option<TabColor>, Option<String>) {
+        // icon, label, color, tooltip
+        match self.docs.get(tab.doc).map(|doc| &doc.body) {
+            Some(WorkBody::Local(local)) => {
+                let local = local.read(cx);
+                (
+                    "icons/laptop.svg",
+                    local.shell_tab_label(tab.shell),
+                    None,
+                    None,
+                )
+            }
+            Some(WorkBody::Session { session, .. }) => {
+                let session = session.read(cx);
+                let icon = if session.shows_files() {
+                    "icons/folder-open.svg"
+                } else {
+                    "icons/square-terminal.svg"
+                };
+                if session.shell_count() == 0 {
+                    (icon, session.placeholder_tab_label(), None, None)
+                } else {
+                    (
+                        icon,
+                        session.shell_tab_label(tab.shell, cx),
+                        session.shell_tab_color(tab.shell, cx),
+                        session.shell_tab_tooltip(tab.shell, cx),
+                    )
+                }
+            }
+            None => ("icons/square-terminal.svg", String::new(), None, None),
+        }
+    }
+
+    fn open_shell_tab_menu(&mut self, tab: StripTab, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.activate_shell_tab(tab, cx);
+        match self.docs.get(tab.doc).map(|doc| match &doc.body {
+            WorkBody::Local(local) => WorkBody::Local(local.clone()),
+            WorkBody::Session {
+                session,
+                kind,
+                surface,
+            } => WorkBody::Session {
+                session: session.clone(),
+                kind: *kind,
+                surface: surface.clone(),
+            },
+        }) {
+            Some(WorkBody::Local(local)) => {
+                local.update(cx, |local, cx| local.request_tab_menu(tab.shell, position, cx));
+            }
+            Some(WorkBody::Session { session, .. }) => {
+                if session.read(cx).shell_count() > 0 {
+                    session.update(cx, |session, cx| {
+                        session.request_tab_menu(tab.shell, position, cx)
+                    });
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn drop_shell_tab(
+        &mut self,
+        dragged: &DraggedDoc,
+        target: StripTab,
+        pane: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let after = self
+            .tab_slot
+            .is_some_and(|(doc, shell, after)| doc == target.doc && shell == target.shell && after);
+        if dragged.ix == target.doc {
+            match self.docs.get(target.doc).and_then(|doc| doc.session().cloned()) {
+                Some(session) => {
+                    session.update(cx, |session, cx| {
+                        session.reorder_shell_tab(dragged.shell, Some(target.shell), after, cx);
+                    });
+                    self.activate_shell_tab(
+                        StripTab {
+                            doc: target.doc,
+                            shell: dragged.shell,
+                        },
+                        cx,
+                    );
+                    return;
+                }
+                None => {}
+            }
+        }
+        self.move_into(dragged.ix, pane, Some((target.doc, after)), cx);
+    }
+
     fn track_tab_slot(
         &mut self,
-        ix: usize,
+        tab: StripTab,
         bounds: Bounds<Pixels>,
         point: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
         if !bounds_contain(bounds, point) {
-            if self.tab_slot.is_some_and(|(id, _)| id == ix) {
+            if self
+                .tab_slot
+                .is_some_and(|(doc, shell, _)| doc == tab.doc && shell == tab.shell)
+            {
                 self.tab_slot = None;
                 cx.notify();
             }
             return;
         }
         let after = point.x >= bounds.center().x;
-        if self.tab_slot == Some((ix, after)) {
+        if self.tab_slot == Some((tab.doc, tab.shell, after)) {
             return;
         }
-        self.tab_slot = Some((ix, after));
+        self.tab_slot = Some((tab.doc, tab.shell, after));
         self.hover = None;
         cx.notify();
     }
