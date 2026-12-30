@@ -799,14 +799,11 @@ impl AppView {
                 }
             }
             PaletteCommand::NewTerminal => self.open_extra_terminal(cx),
-            PaletteCommand::ToggleSftpPane => self.toggle_sftp_pane(window, cx),
+            PaletteCommand::ToggleSftpPane => self.toggle_sftp_pane(cx),
             PaletteCommand::ToggleSidebar => self.toggle_sidebar(cx),
             PaletteCommand::ToggleServerPanel => self.toggle_server_panel(window, cx),
             PaletteCommand::FocusFiles => {
-                let Some(session) = self.tabs.get(self.active_tab) else {
-                    return;
-                };
-                session.update(cx, |session, cx| session.toggle_files_focus(window, cx));
+                self.toggle_files_focus(window, cx);
             }
             PaletteCommand::ReconnectSession => {
                 let Some(session) = self.tabs.get(self.active_tab) else {
@@ -1181,8 +1178,8 @@ impl AppView {
         self.open_server(entry, window, cx);
     }
 
-    /// Open this host's files as their own tab. Connects first when the host
-    /// is not already open.
+    /// Add this host's SFTP tab. Connects first when the host is not already
+    /// open. A second request brings the existing SFTP tab forward.
     fn open_sftp_by_id(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let kind = self
             .vault_state
@@ -1217,7 +1214,10 @@ impl AppView {
         self.connect_with_prompt(entry, ConnectIntent::OpenSftp, window, cx);
     }
 
-    /// Open a terminal for a host whose primary view is the file browser.
+    /// Add a numbered shell on this host. Connects first when the host is not
+    /// already open. An open connection gets the next shell, unless the only
+    /// tab so far is SFTP: then the existing shell comes forward as
+    /// `{connection} - 1`.
     pub(crate) fn open_terminal_by_id(
         &mut self,
         id: Uuid,
@@ -1230,7 +1230,7 @@ impl AppView {
             .manager()
             .and_then(|vm| vm.get_entry(id).ok());
         let Some(entry) = entry else { return };
-        if !entry.kind.uses_ssh() {
+        if entry.kind.is_remote_desktop() {
             self.open_server(entry, window, cx);
             return;
         }
@@ -1238,13 +1238,27 @@ impl AppView {
         if let Some(idx) = self.tab_index_for_host(&server_id, cx) {
             self.showing_local = false;
             let session = self.tabs[idx].clone();
-            self.workspace.update(cx, |workspace, cx| {
-                workspace.open_doc(session, WorkKind::Terminal, cx)
-            });
+            self.add_terminal_on_session(session, cx);
             self.change_active_tab(idx, cx);
             return;
         }
         self.connect_with_prompt(entry, ConnectIntent::OpenTab, window, cx);
+    }
+
+    /// Bring this connection's terminal tab forward. If that tab is already
+    /// there, open the next numbered shell on the same connection.
+    fn add_terminal_on_session(&mut self, session: Entity<ServerSession>, cx: &mut Context<Self>) {
+        let had_terminal = self
+            .workspace
+            .read(cx)
+            .has_session_kind(&session, WorkKind::Terminal);
+        let shell_count = session.read(cx).shell_count();
+        self.workspace.update(cx, |workspace, cx| {
+            workspace.open_doc(session.clone(), WorkKind::Terminal, cx)
+        });
+        if had_terminal || shell_count == 0 {
+            session.update(cx, |session, cx| session.open_extra_terminal(cx));
+        }
     }
 
     /// Connect again to every host that was open when g-ssh last closed.
@@ -1927,11 +1941,15 @@ impl AppView {
                     this.show_left_source_picker(session_entity, window, cx);
                 }
                 ServerSessionEvent::ShowSftp => {
-                    // SFTP is this connection's other face, so the tab it is
-                    // already in just switches to it.
                     let session = session_entity.clone();
                     this.workspace.update(cx, |workspace, cx| {
                         workspace.open_doc(session, WorkKind::Sftp, cx);
+                    });
+                }
+                ServerSessionEvent::ShowTerminal => {
+                    let session = session_entity.clone();
+                    this.workspace.update(cx, |workspace, cx| {
+                        workspace.open_doc(session, WorkKind::Terminal, cx);
                     });
                 }
                 ServerSessionEvent::PathsChanged { local, remote } => {
@@ -3187,6 +3205,21 @@ impl AppView {
             self.close_local_or_leave(cx);
             return;
         }
+        if self.workspace.read(cx).focused_is_sftp() {
+            self.workspace
+                .update(cx, |workspace, cx| workspace.close_focused_sftp(cx));
+            return;
+        }
+        let Some(session) = self.tabs.get(self.active_tab).cloned() else {
+            return;
+        };
+        let shell_count = session.read(cx).shell_count();
+        if !crate::ui::terminal::tabs::close_last_shell_closes_connection(shell_count) {
+            if let Some(ix) = session.read(cx).focused_shell() {
+                session.update(cx, |session, cx| session.close_terminal(ix, cx));
+            }
+            return;
+        }
         let idx = self.active_tab;
         self.close_tab(idx, cx);
     }
@@ -3195,10 +3228,26 @@ impl AppView {
         if self.is_overlay_open(window, cx) || self.showing_local {
             return;
         }
-        let Some(session) = self.tabs.get(self.active_tab) else {
+        self.toggle_files_focus(window, cx);
+    }
+
+    fn toggle_files_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.showing_local {
+            return;
+        }
+        let Some(session) = self.tabs.get(self.active_tab).cloned() else {
             return;
         };
         session.update(cx, |session, cx| session.toggle_files_focus(window, cx));
+        if session.read(cx).shows_files() {
+            self.workspace.update(cx, |workspace, cx| {
+                workspace.open_doc(session, WorkKind::Sftp, cx)
+            });
+        } else {
+            self.workspace.update(cx, |workspace, cx| {
+                workspace.open_doc(session, WorkKind::Terminal, cx)
+            });
+        }
     }
 
     fn shortcut_new_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3229,7 +3278,7 @@ impl AppView {
         if self.is_overlay_open(window, cx) {
             return;
         }
-        self.toggle_sftp_pane(window, cx);
+        self.toggle_sftp_pane(cx);
     }
 
     /// One more shell in the active session, over the connection it has.
@@ -3240,16 +3289,15 @@ impl AppView {
                 .update(cx, |local, cx| local.open_shell(cx));
             return;
         }
-        let Some(session) = self.tabs.get(self.active_tab) else {
+        let Some(session) = self.tabs.get(self.active_tab).cloned() else {
             return;
         };
-        session.update(cx, |session, cx| session.open_extra_terminal(cx));
+        self.add_terminal_on_session(session, cx);
     }
 
-    /// ⌘B: bring this connection's file panes to the front, or send them back
-    /// and return to the terminal. One tab serves both faces, so this no
-    /// longer opens a second one.
-    fn toggle_sftp_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// ⌘B: add this connection's SFTP tab, or return to the terminal when
+    /// that tab is already in front.
+    fn toggle_sftp_pane(&mut self, cx: &mut Context<Self>) {
         if self.showing_local {
             return;
         }
@@ -3265,7 +3313,18 @@ impl AppView {
             self.set_status("Files are not ready on this host yet.".to_string(), cx);
             return;
         }
-        session.update(cx, |session, cx| session.toggle_files_face(window, cx));
+        if self.workspace.read(cx).focused_is_sftp() {
+            self.workspace.update(cx, |workspace, cx| {
+                workspace.open_doc(session.clone(), WorkKind::Terminal, cx)
+            });
+            session.update(cx, |session, cx| {
+                session.show_face(WorkKind::Terminal, cx);
+            });
+            return;
+        }
+        self.workspace.update(cx, |workspace, cx| {
+            workspace.open_doc(session, WorkKind::Sftp, cx)
+        });
     }
 
     fn shortcut_toggle_server_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3931,5 +3990,28 @@ mod tests {
     fn tab_cycling_from_home_enters_at_the_ends() {
         assert_eq!(next_tab_index(3, 3), Some(0));
         assert_eq!(prev_tab_index(3, 3), Some(2));
+    }
+
+    #[test]
+    fn sftp_hosts_open_the_file_face_and_ssh_hosts_open_a_terminal() {
+        assert!(matches!(primary_work(ConnectionKind::Sftp), WorkKind::Sftp));
+        assert!(matches!(
+            primary_work(ConnectionKind::Ssh),
+            WorkKind::Terminal
+        ));
+    }
+
+    #[test]
+    fn closing_one_of_several_shells_keeps_the_connection() {
+        assert!(!crate::ui::terminal::tabs::close_last_shell_closes_connection(2));
+        assert!(crate::ui::terminal::tabs::close_last_shell_closes_connection(1));
+    }
+
+    #[test]
+    fn an_sftp_tab_keeps_the_connection_name() {
+        assert_eq!(
+            crate::ui::terminal::tabs::sftp_tab_label("mac@mac"),
+            "mac@mac SFTP"
+        );
     }
 }

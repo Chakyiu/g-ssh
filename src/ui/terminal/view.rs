@@ -188,8 +188,11 @@ pub struct TerminalView {
     pub(crate) shell: ShellHandle,
     /// The remote file this tab was opened to edit. Its name goes on the tab.
     pub(crate) edited_file: Option<String>,
-    /// Name from the tab menu. Absent, the tab shows "Term 2", "Terminal",
-    /// or the file it was opened to edit.
+    /// Stable number on the tab, starting at 1. Closing another shell leaves
+    /// this number alone.
+    pub(crate) shell_number: usize,
+    /// Name from the tab menu. Absent, the tab shows "{connection} - 1",
+    /// "{connection} - 2", and so on.
     pub(crate) tab_title: Option<String>,
     /// Colour from the tab menu. Absent, the mark stays the usual green.
     pub(crate) tab_color: Option<TabColor>,
@@ -331,6 +334,7 @@ impl TerminalView {
             agent_id: uuid::Uuid::new_v4().to_string(),
             shell,
             edited_file: None,
+            shell_number: 1,
             tab_title: None,
             tab_color: None,
             last_snapshot: None,

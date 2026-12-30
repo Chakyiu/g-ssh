@@ -6,9 +6,14 @@ AI-agent-enabled SSH and SFTP client. Keys stay in an encrypted vault.
 Each host is a file you can copy out, and the password in that file is
 sealed with the vault key.
 
-A host opens as a terminal tab or an SFTP tab on the same connection.
-Several shells can share that connection, and a tab can be split so two
-hosts sit side by side.
+A host opens as a numbered shell tab, such as `mac@mac - 1`. Later shells
+on that same connection are `mac@mac - 2`, `mac@mac - 3`. Local shells are
+`Local - 1`, `Local - 2`. Closing a numbered tab leaves the other numbers
+as they are. Add terminal on the host menu opens the next unused number,
+so if `mac@mac - 1` and `mac@mac - 3` remain the new tab is `mac@mac - 4`.
+Add SFTP tab puts that connection's files on the same row. Drag a tab to
+reorder the row, including between tabs from another connection. A tab can
+be split so two hosts sit side by side.
 
 The window is this crate. SSH, SFTP, the terminal emulator, the vault, and
 account sync are in `core`. That library is imported as `gssh`, because Rust
@@ -35,10 +40,11 @@ It runs on macOS 12 or newer, Windows, and Linux (X11 and Wayland).
   search, clickable links, shell history suggestions, and a choice of font
   and colors. Drag a tab onto an edge to split the window. The side panel
   reads CPU, memory, disk, and network from a Linux server.
-- An SFTP tab, opened from the host list, with this computer or another saved
-  server beside the one you opened. Files move in both directions and between
-  two servers, and can be previewed or opened in a local app or in an editor
-  on the server.
+- SFTP, opened as a tab from the host menu, the host list, or the command
+  palette, with this computer or another saved server beside the one you
+  opened. Files move
+  in both directions and between two servers, and can be previewed or opened
+  in a local app or in an editor on the server.
 - Groups, tags, and snippets, including commands that belong to one host.
   The command palette opens a host, connects to an address you type, and runs
   a snippet.

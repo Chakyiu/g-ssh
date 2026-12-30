@@ -573,6 +573,7 @@ impl ServerPanel {
                 session.update(cx, |session, cx| {
                     session.is_sftp_hidden = true;
                     session.is_terminal_focus_pending = true;
+                    cx.emit(crate::ui::session::ServerSessionEvent::ShowTerminal);
                     cx.notify();
                 });
             }

@@ -260,8 +260,9 @@ impl AppView {
             "kind": "local",
             "status": if local_shells.iter().any(|shell| shell.2) { "live" } else { "dead" },
             "selected": target.connection.as_deref() == Some(LOCAL_CONNECTION),
-            "terminals": local_shells.iter().map(|(id, _, alive, active)| json!({
+            "terminals": local_shells.iter().enumerate().map(|(ix, (id, _, alive, active))| json!({
                 "id": id,
+                "title": self.local_terminal.read(cx).shell_tab_label(ix),
                 "alive": alive,
                 "active": active,
                 "selected": target.terminal.as_deref() == Some(id.as_str()),
@@ -279,11 +280,12 @@ impl AppView {
             let terminals: Vec<Value> = session
                 .terminals
                 .iter()
-                .map(|terminal| {
+                .enumerate()
+                .map(|(ix, terminal)| {
                     let view = terminal.read(cx);
                     json!({
                         "id": view.agent_id,
-                        "title": view.tab_title.clone().unwrap_or_else(|| "Terminal".into()),
+                        "title": session.shell_tab_label(ix, cx),
                         "alive": session.disconnected.is_none(),
                         "selected": target.terminal.as_deref() == Some(view.agent_id.as_str()),
                     })

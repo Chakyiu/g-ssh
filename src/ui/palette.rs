@@ -179,7 +179,7 @@ const COMMANDS: [CommandSpec; 16] = [
     },
     CommandSpec {
         command: PaletteCommand::ToggleSftpPane,
-        label: "Open SFTP tab",
+        label: "Add SFTP tab",
         keywords: "toggle sftp tab panes browser files terminal",
         note: "a tab for this connection's files",
         shortcut: Some(TOGGLE_FILES_SHORTCUT),
@@ -1296,11 +1296,11 @@ mod tests {
         assert!(command_labels("terminal", false).is_empty());
         assert_eq!(
             command_labels("terminal", true),
-            ["New terminal", "Open SFTP tab"]
+            ["New terminal", "Add SFTP tab"]
         );
         assert_eq!(
             command_labels("sftp", true),
-            ["Open SFTP tab", "Focus files"]
+            ["Add SFTP tab", "Focus files"]
         );
         assert_eq!(command_labels("", false).len(), 9);
         assert_eq!(command_labels("", true).len(), COMMANDS.len());
