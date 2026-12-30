@@ -893,13 +893,7 @@ impl Workspace {
             .when_some(color, |el, color| {
                 let paint = color.paint();
                 el.bg(tint(paint, if active { 0.32 } else { 0.16 }))
-                    .child(
-                        div()
-                            .size(px(8.))
-                            .flex_none()
-                            .rounded_full()
-                            .bg(paint),
-                    )
+                    .child(div().size(px(8.)).flex_none().rounded_full().bg(paint))
             })
             .when(before, |el| el.child(tab_insert_mark(true)))
             .when(after, |el| el.child(tab_insert_mark(false)))
@@ -1018,7 +1012,12 @@ impl Workspace {
         }
     }
 
-    fn open_shell_tab_menu(&mut self, tab: StripTab, position: Point<Pixels>, cx: &mut Context<Self>) {
+    fn open_shell_tab_menu(
+        &mut self,
+        tab: StripTab,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
         self.activate_shell_tab(tab, cx);
         match self.docs.get(tab.doc).map(|doc| match &doc.body {
             WorkBody::Local(local) => WorkBody::Local(local.clone()),
@@ -1033,7 +1032,9 @@ impl Workspace {
             },
         }) {
             Some(WorkBody::Local(local)) => {
-                local.update(cx, |local, cx| local.request_tab_menu(tab.shell, position, cx));
+                local.update(cx, |local, cx| {
+                    local.request_tab_menu(tab.shell, position, cx)
+                });
             }
             Some(WorkBody::Session { session, .. }) => {
                 if session.read(cx).shell_count() > 0 {
@@ -1057,7 +1058,11 @@ impl Workspace {
             .tab_slot
             .is_some_and(|(doc, shell, after)| doc == target.doc && shell == target.shell && after);
         if dragged.ix == target.doc {
-            match self.docs.get(target.doc).and_then(|doc| doc.session().cloned()) {
+            match self
+                .docs
+                .get(target.doc)
+                .and_then(|doc| doc.session().cloned())
+            {
                 Some(session) => {
                     session.update(cx, |session, cx| {
                         session.reorder_shell_tab(dragged.shell, Some(target.shell), after, cx);

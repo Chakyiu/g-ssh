@@ -11,9 +11,8 @@
 use crate::ui::scale::px;
 use gpui::prelude::*;
 use gpui::{
-    div, relative, Anchor, AnyElement, App, Bounds, Context, DragMoveEvent, Entity,
-    Focusable as _, Hsla, MouseButton, MouseUpEvent, Pixels, Point, SharedString,
-    Window,
+    div, relative, Anchor, AnyElement, App, Bounds, Context, DragMoveEvent, Entity, Focusable as _,
+    Hsla, MouseButton, MouseUpEvent, Pixels, Point, SharedString, Window,
 };
 
 use gpui_component::{
@@ -129,11 +128,9 @@ fn clean_tab_title(raw: &str) -> Option<String> {
     }
 }
 
-
 fn tint(color: Hsla, alpha: f32) -> Hsla {
     Hsla { a: alpha, ..color }
 }
-
 
 /// Which tab is active after the one at `closed` is removed, leaving
 /// `remaining` tabs. The active shell stays active; closing it moves to the
@@ -367,7 +364,6 @@ struct DraggedTab {
     ix: usize,
 }
 
-
 impl ServerSession {
     /// The shell the keyboard goes to: the active tab of the cell last clicked.
     pub fn active_terminal(&self) -> Option<&Entity<TerminalView>> {
@@ -378,7 +374,6 @@ impl ServerSession {
     fn focused_index(&self) -> Option<usize> {
         self.shown(self.current_pane())
     }
-
 
     fn current_pane(&self) -> usize {
         if layout_contains(&self.layout, self.focused_pane) {
@@ -396,7 +391,6 @@ impl ServerSession {
             pane.tabs.first().copied()
         }
     }
-
 
     fn pane_for(&self, ix: usize) -> Option<usize> {
         self.panes.iter().position(|pane| pane.tabs.contains(&ix))
@@ -948,7 +942,12 @@ impl ServerSession {
         self.can_open_terminal()
     }
 
-    pub(crate) fn request_tab_menu(&mut self, ix: usize, position: Point<Pixels>, cx: &mut Context<Self>) {
+    pub(crate) fn request_tab_menu(
+        &mut self,
+        ix: usize,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
         self.open_tab_menu(ix, position, cx);
     }
 
@@ -1324,7 +1323,6 @@ impl ServerSession {
         }
     }
 
-
     /// Show the file panes, or the terminal if they are already in front. The
     /// keys follow the face, so the terminal is ready to type in when it
     /// comes back.
@@ -1459,7 +1457,6 @@ impl ServerSession {
             .child(self.terminal_body(pane, view, cx))
             .into_any_element()
     }
-
 
     /// The shell, with dock bands over it while a tab is dragged. The tab
     /// strip stays above this, so a drop there puts the tab back in the row.
@@ -1663,7 +1660,6 @@ impl ServerSession {
         .into_any_element()
     }
 }
-
 
 /// A small flat button sized for the session and terminal headers.
 pub(crate) fn header_button(

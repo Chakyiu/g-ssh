@@ -3945,10 +3945,7 @@ mod tests {
 
     #[test]
     fn sftp_hosts_open_the_file_face_and_ssh_hosts_open_a_terminal() {
-        assert!(matches!(
-            primary_work(ConnectionKind::Sftp),
-            WorkKind::Sftp
-        ));
+        assert!(matches!(primary_work(ConnectionKind::Sftp), WorkKind::Sftp));
         assert!(matches!(
             primary_work(ConnectionKind::Ssh),
             WorkKind::Terminal

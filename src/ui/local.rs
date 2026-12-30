@@ -5,13 +5,11 @@
 use crate::ui::scale::px;
 use gpui::prelude::*;
 use gpui::{
-    div, Anchor, AnyElement, Context, DragMoveEvent, Entity, EventEmitter,
-    Focusable as _, Pixels, Point, StyleRefinement, Window,
+    div, Anchor, AnyElement, Context, DragMoveEvent, Entity, EventEmitter, Focusable as _, Pixels,
+    Point, StyleRefinement, Window,
 };
 
-use gpui_component::{
-    h_flex, tooltip::Tooltip, v_flex, ActiveTheme as _, Icon, WindowExt as _,
-};
+use gpui_component::{h_flex, tooltip::Tooltip, v_flex, ActiveTheme as _, Icon, WindowExt as _};
 use gssh::ssh::shell::ShellHandle;
 use gssh::vault::SnippetBody;
 
