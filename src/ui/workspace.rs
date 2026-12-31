@@ -461,6 +461,11 @@ impl Workspace {
                     }
                 })
                 .collect();
+            // A background host can have a document before the active one
+            // in any pane. Shift the selection along with its document.
+            if pane.active > closed {
+                pane.active -= 1;
+            }
             if !pane.tabs.contains(&pane.active) {
                 pane.active = pane.tabs.first().copied().unwrap_or(0);
             }
@@ -1596,6 +1601,44 @@ mod tests {
         assert_eq!(workspace.panes.len(), 1);
         assert!(workspace.panes[0].tabs.is_empty());
         assert_eq!(workspace.strips, [Vec::<StripTab>::new()]);
+    }
+
+    #[test]
+    fn closing_a_background_host_keeps_other_panes_and_selections() {
+        // The target's two shells (doc 0) and SFTP (doc 2) are in different
+        // panes. Keep the other hosts and Local (doc 4) where they were.
+        let sftp = StripTab {
+            sftp: true,
+            ..tab(2, 0)
+        };
+        let mut workspace = Workspace {
+            panes: vec![
+                TermPane {
+                    tabs: vec![0, 1, 3],
+                    active: 1,
+                },
+                TermPane {
+                    tabs: vec![2, 4, 5],
+                    active: 4,
+                },
+            ],
+            strips: vec![
+                vec![tab(0, 0), tab(1, 0), tab(0, 1), tab(3, 0)],
+                vec![sftp, tab(4, 0), tab(5, 0)],
+            ],
+            ..Workspace::default()
+        };
+
+        // remove_session removes the matching documents in reverse order.
+        workspace.forget_doc_index(2);
+        workspace.forget_doc_index(0);
+
+        assert_eq!(workspace.panes[0].tabs, [0, 1]);
+        assert_eq!(workspace.panes[1].tabs, [2, 3]);
+        assert_eq!(workspace.shown(0), Some(0));
+        assert_eq!(workspace.shown(1), Some(2));
+        assert_eq!(workspace.strips[0], [tab(0, 0), tab(1, 0)]);
+        assert_eq!(workspace.strips[1], [tab(2, 0), tab(3, 0)]);
     }
 
     #[test]

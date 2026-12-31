@@ -89,7 +89,7 @@ pub enum SidebarEvent {
     /// A numbered shell on this host. A host that is already open gets the
     /// next shell on the same connection.
     OpenTerminal(Uuid),
-    CloseServer(Uuid),
+    CloseSessionRequested(Uuid),
     CloseAllSessionsRequested,
     AddServerRequested,
     ShowAllServers,
@@ -1637,7 +1637,6 @@ impl Sidebar {
 
     fn host_menu_items(&self, entry_id: Uuid, cx: &Context<Self>) -> Vec<ContextMenuItem> {
         let kind = self.kind_of(entry_id, cx);
-        let has_session = self.open_session(&entry_id).is_some();
         let mut items = Vec::new();
         if kind.is_remote_desktop() {
             items.push(
@@ -1773,20 +1772,6 @@ impl Sidebar {
             )
             .icon("icons/clipboard-copy.svg"),
         );
-        if has_session {
-            items.push(
-                ContextMenuItem::new(
-                    "host-menu-close",
-                    "Close session",
-                    cx.listener(move |this, _, _, cx| {
-                        this.host_menu = None;
-                        cx.emit(SidebarEvent::CloseServer(entry_id));
-                        cx.notify();
-                    }),
-                )
-                .icon("icons/x.svg"),
-            );
-        }
         items.extend(
             sharing::menu_choices(&self.vault_state, entry_id, cx)
                 .into_iter()
@@ -1816,6 +1801,20 @@ impl Sidebar {
             .icon("icons/trash.svg")
             .danger(),
         );
+        if self.open_session(&entry_id).is_some() {
+            items.push(
+                ContextMenuItem::new(
+                    "host-menu-close",
+                    "Close session",
+                    cx.listener(move |this, _, _, cx| {
+                        this.host_menu = None;
+                        cx.emit(SidebarEvent::CloseSessionRequested(entry_id));
+                        cx.notify();
+                    }),
+                )
+                .icon("icons/x.svg"),
+            );
+        }
         items
     }
 

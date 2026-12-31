@@ -266,18 +266,20 @@ pub struct AppView {
     showing_local: bool,
 }
 
+fn saved_host_name(vm: &gssh::vault::VaultManager, id: Uuid) -> Option<String> {
+    let entry = vm.get_entry(id).ok()?;
+    Some(if entry.label.is_empty() {
+        entry.host
+    } else {
+        entry.label
+    })
+}
+
 fn export_heading(vm: &gssh::vault::VaultManager, scope: ExportScope) -> String {
     match scope {
-        ExportScope::Connection(id) => vm
-            .get_entry(id)
-            .map(|entry| {
-                if entry.label.is_empty() {
-                    entry.host
-                } else {
-                    entry.label
-                }
-            })
-            .unwrap_or_else(|_| "Connection".into()),
+        ExportScope::Connection(id) => {
+            saved_host_name(vm, id).unwrap_or_else(|| "Connection".into())
+        }
         ExportScope::Group(id) => vm
             .list_group_paths()
             .into_iter()
@@ -335,7 +337,7 @@ impl AppView {
             SidebarEvent::OpenServer(id) => this.open_server_by_id(*id, window, cx),
             SidebarEvent::OpenSftp(id) => this.open_sftp_by_id(*id, window, cx),
             SidebarEvent::OpenTerminal(id) => this.open_terminal_by_id(*id, window, cx),
-            SidebarEvent::CloseServer(id) => this.close_server_by_id(*id, cx),
+            SidebarEvent::CloseSessionRequested(id) => this.confirm_close_session(*id, window, cx),
             SidebarEvent::CloseAllSessionsRequested => this.confirm_close_all_sessions(window, cx),
             SidebarEvent::AddServerRequested => this.show_server_form(FormMode::Add, window, cx),
             SidebarEvent::ShowAllServers => this.show_all_servers(cx),
@@ -574,10 +576,64 @@ impl AppView {
         self.change_active_tab(0, cx);
     }
 
-    fn confirm_close_all_sessions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.has_open_sessions(cx) || self.is_overlay_open(window, cx) {
+    fn confirm_close_session(&self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(idx) = self.tab_index_for_host(&id.to_string(), cx) else {
+            return;
+        };
+        let Some(name) = self
+            .vault_state
+            .read(cx)
+            .manager()
+            .and_then(|vm| saved_host_name(vm, id))
+        else {
+            return;
+        };
+        let session = self.tabs[idx].entity_id();
+        let generation = self.tabs[idx].read(cx).connection_generation;
+        self.show_close_dialog(
+            format!("Close session for {name}?"),
+            "This will close all terminals, SFTP tabs and remote desktop connections for this host only. Running commands and file transfers may be interrupted.",
+            "Close session",
+            move |this, cx| {
+                let open = this.tabs.iter().map(|tab| {
+                    (tab.entity_id(), tab.read(cx).connection_generation)
+                });
+                if let Some(idx) = confirmed_session_index(session, generation, open) {
+                    this.close_tab(idx, cx);
+                }
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn confirm_close_all_sessions(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_open_sessions(cx) {
             return;
         }
+        self.show_close_dialog(
+            "Close all sessions?",
+            "This will close every session in g-ssh, including local terminals and sessions on other hosts. Running commands and file transfers may be interrupted.",
+            "Close all",
+            Self::close_all_sessions,
+            window,
+            cx,
+        );
+    }
+
+    fn show_close_dialog(
+        &self,
+        title: impl Into<gpui::SharedString>,
+        body: &'static str,
+        confirm_label: &'static str,
+        on_confirm: impl Fn(&mut Self, &mut Context<Self>) + Copy + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_overlay_open(window, cx) {
+            return;
+        }
+        let title = title.into();
         let cancel_button = cx.focus_handle();
         let close_button = cx.focus_handle();
         let initial_focus = std::cell::Cell::new(true);
@@ -587,13 +643,13 @@ impl AppView {
                 cancel_button.focus(window, cx);
             }
             // The dialog consumes Enter before the focused button sees it.
-            // Only an explicit move to Close all should make Enter destructive.
+            // Only an explicit move to the destructive button should confirm.
             let dialog = dialog.on_ok({
                 let close_button = close_button.clone();
                 let app = app.clone();
                 move |_, window, cx| {
                     if close_button.is_focused(window) {
-                        app.update(cx, |this, cx| this.close_all_sessions(cx)).ok();
+                        app.update(cx, on_confirm).ok();
                     }
                     true
                 }
@@ -601,30 +657,28 @@ impl AppView {
             let app = app.clone();
             let actions = DialogFooter::new()
                 .child(
-                    Button::new("cancel-close-all")
+                    Button::new("cancel-close")
                         .track_focus(&cancel_button)
                         .ghost()
                         .child("Cancel")
                         .on_click(|_, window, cx| window.close_dialog(cx)),
                 )
                 .child(
-                    Button::new("confirm-close-all")
+                    Button::new("confirm-close")
                         .track_focus(&close_button)
                         .danger()
-                        .child("Close all")
+                        .child(confirm_label)
                         .on_click(move |_, window, cx| {
                             window.close_dialog(cx);
-                            app.update(cx, |this, cx| this.close_all_sessions(cx)).ok();
+                            app.update(cx, on_confirm).ok();
                         }),
                 );
             dialog_chrome(dialog).w(dialog_narrow()).child(
                 v_flex()
                     .p(px(12.))
                     .gap(px(8.))
-                    .child(DialogHeader::new().child(DialogTitle::new().child("Close all sessions?")))
-                    .child(div().text_size(px(12.5)).child(
-                        "This will close every session in g-ssh, including local terminals and sessions on other hosts. Running commands and file transfers may be interrupted.",
-                    ))
+                    .child(DialogHeader::new().child(DialogTitle::new().child(title.clone())))
+                    .child(div().text_size(px(12.5)).child(body))
                     .child(actions),
             )
         });
@@ -1578,12 +1632,6 @@ impl AppView {
         self.change_active_tab(self.active_tab, cx);
     }
 
-    fn close_server_by_id(&mut self, id: Uuid, cx: &mut Context<Self>) {
-        if let Some(idx) = self.tab_index_for_host(&id.to_string(), cx) {
-            self.close_tab(idx, cx);
-        }
-    }
-
     /// Persist the recency timestamp the sidebar uses to order recent hosts.
     /// Best-effort: a write failure is logged, never surfaced.
     fn record_open(&mut self, id: Uuid, cx: &mut Context<Self>) {
@@ -2355,6 +2403,11 @@ impl AppView {
         self.workspace
             .update(cx, |workspace, cx| workspace.remove_session(&session, cx));
         session.update(cx, |s, cx| s.cleanup_before_close(cx));
+        // The catalog may have opened the menu over a hidden workspace.
+        if self.workspace.read(cx).is_showing_hosts() {
+            self.change_active_tab(self.tabs.len(), cx);
+            return;
+        }
         // Closing the connection that was in front can reveal the local tab.
         if self.workspace.read(cx).focused_is_local() {
             self.showing_local = true;
@@ -3974,6 +4027,16 @@ fn transfer_notification_title(kind: TransferKind, is_failed: bool) -> &'static 
     }
 }
 
+/// While the dialog was open, tabs may have moved, a host may have reopened
+/// in a new session, or a retry may have replaced the connection in place.
+fn confirmed_session_index(
+    session: EntityId,
+    generation: u64,
+    mut open: impl Iterator<Item = (EntityId, u64)>,
+) -> Option<usize> {
+    open.position(|current| current == (session, generation))
+}
+
 /// The active index after the tab at `closed` is removed from `tab_count`
 /// tabs. The home view sits past the last tab and stays in front when it was.
 fn active_tab_after_close(active: usize, closed: usize, tab_count: usize) -> usize {
@@ -4034,6 +4097,21 @@ mod tests {
             transfer_notification_title(TransferKind::Download, false),
             "Download finished"
         );
+    }
+
+    #[test]
+    fn close_confirmation_follows_the_original_session_but_never_a_replacement() {
+        let target = EntityId::from(1);
+        let other = EntityId::from(2);
+        let replacement = EntityId::from(3);
+        let resolve =
+            |open: &[(EntityId, u64)]| confirmed_session_index(target, 1, open.iter().copied());
+
+        assert_eq!(resolve(&[(target, 1), (other, 1)]), Some(0));
+        assert_eq!(resolve(&[(other, 1), (target, 1)]), Some(1));
+        assert_eq!(resolve(&[(other, 1)]), None);
+        assert_eq!(resolve(&[(replacement, 1), (other, 1)]), None);
+        assert_eq!(resolve(&[(target, 2), (other, 1)]), None);
     }
 
     #[test]
