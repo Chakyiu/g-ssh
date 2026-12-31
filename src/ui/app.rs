@@ -301,8 +301,12 @@ impl AppView {
     ) -> Self {
         let servers_view = cx.new(|cx| ServersView::new(vault_state.clone(), window, cx));
         let sidebar = cx.new(|cx| Sidebar::new(vault_state.clone(), window, cx));
-        let workspace = cx.new(|cx| Workspace::new(cx));
+        let workspace = cx.new(|_| Workspace::default());
         let local_terminal = cx.new(|cx| LocalTerminal::new(vault_state.clone(), cx));
+        // Both the sidebar and the full host list open the same menu here.
+        // A local shell can start or stop without changing the remote tabs.
+        cx.observe(&sidebar, |_, _, cx| cx.notify()).detach();
+        cx.observe(&local_terminal, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(
             &local_terminal,
             window,
@@ -332,6 +336,7 @@ impl AppView {
             SidebarEvent::OpenSftp(id) => this.open_sftp_by_id(*id, window, cx),
             SidebarEvent::OpenTerminal(id) => this.open_terminal_by_id(*id, window, cx),
             SidebarEvent::CloseServer(id) => this.close_server_by_id(*id, cx),
+            SidebarEvent::CloseAllSessionsRequested => this.confirm_close_all_sessions(window, cx),
             SidebarEvent::AddServerRequested => this.show_server_form(FormMode::Add, window, cx),
             SidebarEvent::ShowAllServers => this.show_all_servers(cx),
             SidebarEvent::OpenLocal => this.show_local(window, cx),
@@ -388,6 +393,10 @@ impl AppView {
             |this, _, event, window, cx| match event {
                 ServersViewEvent::OpenServer(summary) => {
                     this.open_server_by_id(summary.id, window, cx)
+                }
+                ServersViewEvent::ShowHostMenu(id, position) => {
+                    this.sidebar
+                        .update(cx, |sidebar, cx| sidebar.show_host_menu(*id, *position, cx));
                 }
                 ServersViewEvent::AddServerRequested => {
                     this.show_server_form(FormMode::Add, window, cx)
@@ -532,22 +541,93 @@ impl AppView {
     pub fn close_everything(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_overlays(window, cx);
         let closed_sessions = self.tabs.len();
-        for session in std::mem::take(&mut self.tabs) {
-            session.update(cx, |session, cx| session.cleanup_before_close(cx));
-        }
-        self.pending_snippet_for_server = None;
-        self.sessions_owed_startup_snippet.clear();
-        self.sessions_owed_reconnect.clear();
         self.picker_owed_after_unlock = None;
         self.tabs_owed_after_unlock = None;
-        self.showing_local = false;
-        self.workspace
-            .update(cx, |workspace, cx| workspace.dismiss_local(cx));
-        self.change_active_tab(0, cx);
+        self.close_all_sessions(cx);
         tracing::info!(
             closed_sessions,
             "closed everything that belonged to the deleted vault"
         );
+    }
+
+    fn has_open_sessions(&self, cx: &App) -> bool {
+        !self.tabs.is_empty() || self.local_terminal.read(cx).shell_count() > 0
+    }
+
+    fn close_all_sessions(&mut self, cx: &mut Context<Self>) {
+        // One entry per connection, regardless of how many shells and file
+        // tabs share it. Clear the surfaces together before saving the empty
+        // tab list so no intermediate tab gets activated.
+        for session in std::mem::take(&mut self.tabs) {
+            session.update(cx, |session, cx| session.cleanup_before_close(cx));
+        }
+        self.local_terminal
+            .update(cx, |local, cx| local.close_all(cx));
+        self.workspace.update(cx, |workspace, cx| {
+            workspace.clear();
+            cx.notify();
+        });
+        self.pending_snippet_for_server = None;
+        self.sessions_owed_startup_snippet.clear();
+        self.sessions_owed_reconnect.clear();
+        self.showing_local = false;
+        self.change_active_tab(0, cx);
+    }
+
+    fn confirm_close_all_sessions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_open_sessions(cx) || self.is_overlay_open(window, cx) {
+            return;
+        }
+        let cancel_button = cx.focus_handle();
+        let close_button = cx.focus_handle();
+        let initial_focus = std::cell::Cell::new(true);
+        let app = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if initial_focus.replace(false) {
+                cancel_button.focus(window, cx);
+            }
+            // The dialog consumes Enter before the focused button sees it.
+            // Only an explicit move to Close all should make Enter destructive.
+            let dialog = dialog.on_ok({
+                let close_button = close_button.clone();
+                let app = app.clone();
+                move |_, window, cx| {
+                    if close_button.is_focused(window) {
+                        app.update(cx, |this, cx| this.close_all_sessions(cx)).ok();
+                    }
+                    true
+                }
+            });
+            let app = app.clone();
+            let actions = DialogFooter::new()
+                .child(
+                    Button::new("cancel-close-all")
+                        .track_focus(&cancel_button)
+                        .ghost()
+                        .child("Cancel")
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                )
+                .child(
+                    Button::new("confirm-close-all")
+                        .track_focus(&close_button)
+                        .danger()
+                        .child("Close all")
+                        .on_click(move |_, window, cx| {
+                            window.close_dialog(cx);
+                            app.update(cx, |this, cx| this.close_all_sessions(cx)).ok();
+                        }),
+                );
+            dialog_chrome(dialog).w(dialog_narrow()).child(
+                v_flex()
+                    .p(px(12.))
+                    .gap(px(8.))
+                    .child(DialogHeader::new().child(DialogTitle::new().child("Close all sessions?")))
+                    .child(div().text_size(px(12.5)).child(
+                        "This will close every session in g-ssh, including local terminals and sessions on other hosts. Running commands and file transfers may be interrupted.",
+                    ))
+                    .child(actions),
+            )
+        });
     }
 
     /// Called by `RootView` each time the vault opens: put focus back where
@@ -3547,6 +3627,10 @@ impl Render for AppView {
 
         let title_bar = self.render_title_bar(window, cx);
         let active_body = self.render_active_tab(cx);
+        let has_sessions = self.has_open_sessions(cx);
+        let host_menu = self
+            .sidebar
+            .update(cx, |sidebar, cx| sidebar.render_host_menu(has_sessions, cx));
 
         // A short message from the last action floats over the bottom of the
         // working area for a few seconds.
@@ -3704,6 +3788,7 @@ impl Render for AppView {
                             .children(toast),
                     ),
             )
+            .children(host_menu)
             .when_some(self.settings_view.as_ref(), |el, sv| el.child(sv.clone()))
             .when_some(self.command_palette.as_ref(), |el, sl| el.child(sl.clone()))
     }

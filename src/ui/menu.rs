@@ -29,7 +29,8 @@ pub struct ContextMenuItem {
     icon: Option<SharedString>,
     shortcut: Option<SharedString>,
     danger: bool,
-    on_click: ClickHandler,
+    separator_before: bool,
+    on_click: Option<ClickHandler>,
 }
 
 impl ContextMenuItem {
@@ -44,7 +45,8 @@ impl ContextMenuItem {
             icon: None,
             shortcut: None,
             danger: false,
-            on_click: Box::new(on_click),
+            separator_before: false,
+            on_click: Some(Box::new(on_click)),
         }
     }
 
@@ -64,6 +66,18 @@ impl ContextMenuItem {
         self.danger = true;
         self
     }
+
+    pub fn separator_before(mut self) -> Self {
+        self.separator_before = true;
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        if disabled {
+            self.on_click = None;
+        }
+        self
+    }
 }
 
 /// Render the shared menu panel (the bordered box of items). Used by both the
@@ -76,12 +90,13 @@ fn menu_panel(
     cx: &App,
 ) -> gpui::Stateful<gpui::Div> {
     let fg = cx.theme().foreground;
-    let danger = cx.theme().danger;
+    let danger = crate::theme::red_error();
     let muted = cx.theme().muted_foreground;
     let radius = cx.theme().radius;
     let inner_radius = (radius - px(4.)).max(px(0.));
     let bg = cx.theme().popover;
     let border_c = crate::theme::border_focused();
+    let divider = crate::theme::border();
     let hover_bg = cx.theme().list_hover;
     let active_bg = cx.theme().list_active;
     let has_icons = items.iter().any(|item| item.icon.is_some());
@@ -97,9 +112,18 @@ fn menu_panel(
         .shadow_md()
         .p(px(2.))
         .min_w(px(140.))
-        .children(items.into_iter().map(move |item| {
-            let item_fg = if item.danger { danger } else { fg };
-            div()
+        .children(items.into_iter().flat_map(move |item| {
+            let item_fg = if item.on_click.is_none() {
+                muted
+            } else if item.danger {
+                danger
+            } else {
+                fg
+            };
+            let separator = item
+                .separator_before
+                .then(|| div().h(px(1.)).my(px(3.)).bg(divider).into_any_element());
+            let row = div()
                 .id(item.id)
                 .h(px(22.))
                 .px(px(6.))
@@ -109,10 +133,12 @@ fn menu_panel(
                 .gap(px(6.))
                 .text_size(px(12.))
                 .text_color(item_fg)
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .active(move |s| s.bg(active_bg))
-                .on_click(item.on_click)
+                .when_some(item.on_click, |el, on_click| {
+                    el.cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .active(move |s| s.bg(active_bg))
+                        .on_click(on_click)
+                })
                 .map(|el| match item.icon {
                     Some(path) => el.child(
                         Icon::new(IconName::File)
@@ -131,7 +157,8 @@ fn menu_panel(
                         .text_size(px(10.5))
                         .text_color(muted)
                         .child(shortcut)
-                }))
+                }));
+            separator.into_iter().chain([row.into_any_element()])
         }))
         .when_some(footer, |el, footer| el.child(footer))
 }

@@ -7,7 +7,7 @@ use crate::ui::scale::px;
 use gpui::prelude::*;
 use gpui::{
     div, svg, Anchor, App, ClipboardItem, Context, Entity, EventEmitter, Focusable, MouseButton,
-    MouseDownEvent, Window,
+    MouseDownEvent, Pixels, Point, Window,
 };
 
 use gpui_component::{
@@ -59,6 +59,7 @@ struct RowPlace {
 
 pub enum ServersViewEvent {
     OpenServer(ServerEntrySummary),
+    ShowHostMenu(Uuid, Point<Pixels>),
     AddServerRequested,
     ImportRequested,
     /// Seal a g-ssh export file back into the vault.
@@ -505,6 +506,15 @@ impl ServersView {
             .on_click(cx.listener(move |_, _, _, cx| {
                 cx.emit(ServersViewEvent::OpenServer(entry.clone()));
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_menu_for = None;
+                    cx.emit(ServersViewEvent::ShowHostMenu(id, event.position));
+                    cx.notify();
+                }),
+            )
             .when(!place.is_first, |row| {
                 row.child(
                     div()
