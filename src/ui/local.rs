@@ -263,6 +263,19 @@ impl LocalTerminal {
         self.close_shell(self.active, cx);
     }
 
+    /// Unlike dismissing the local tab, also stop the last (possibly hidden) PTY.
+    pub(crate) fn close_all(&mut self, cx: &mut Context<Self>) {
+        for shell in self.shells.drain(..) {
+            shell.view.read(cx).shell.close();
+        }
+        self.active = 0;
+        self.spawn_error = None;
+        self.focus_pending = false;
+        self.tab_menu = None;
+        self.panel_shown = false;
+        cx.notify();
+    }
+
     fn grid_size(&self, cx: &gpui::App) -> (u16, u16) {
         self.shells
             .get(self.active)

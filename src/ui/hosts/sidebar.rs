@@ -36,7 +36,6 @@ const SIDEBAR_MAX_WIDTH: f32 = 480.;
 /// Designed pixels kept for the session beside the sidebar.
 const SIDEBAR_RESERVED: f32 = 420.;
 const ROW_HEIGHT: f32 = 28.;
-const SIDEBAR_GROUP: &str = "sidebar-host-row";
 /// Cap on how many closed-but-recent hosts the RECENT zone shows. The full
 /// catalog lives behind the "All hosts" button, so this stays a short list.
 const RECENT_LIMIT: usize = 6;
@@ -77,13 +76,21 @@ struct DraggedHost {
     id: Uuid,
 }
 
+#[derive(Clone, Copy)]
+enum MenuTarget {
+    Host(Uuid),
+    Local,
+    AllHosts,
+}
+
 pub enum SidebarEvent {
     OpenServer(Uuid),
     OpenSftp(Uuid),
     /// A numbered shell on this host. A host that is already open gets the
     /// next shell on the same connection.
     OpenTerminal(Uuid),
-    CloseServer(Uuid),
+    CloseSessionRequested(Uuid),
+    CloseAllSessionsRequested,
     AddServerRequested,
     ShowAllServers,
     EditServerRequested(Uuid),
@@ -102,8 +109,8 @@ pub struct Sidebar {
     /// Open sessions in tab order. A `Vec`, not a map, so rows don't jump as
     /// sessions come and go.
     sessions: Vec<(String, HostStatus)>,
-    /// Right-click on a host opens its actions at the cursor.
-    host_menu: Option<(Uuid, Point<Pixels>)>,
+    /// Right-click on a host or navigation row opens its actions at the cursor.
+    host_menu: Option<(MenuTarget, Point<Pixels>)>,
     /// Right-click on a folder opens its actions at the cursor.
     group_menu: Option<(Uuid, Point<Pixels>)>,
     /// Folder paths the user folded shut. A path absent here is open, so a
@@ -222,29 +229,22 @@ impl Sidebar {
         }
     }
 
-    /// One host row. `compact` rows (recent hosts) are dimmed. `show_close`
-    /// adds a disconnect button, for open sessions only. `reorder_group` is
+    /// One host row. Hosts without a session are dimmed. `reorder_group` is
     /// the folder the row starts in; the drag may end in another folder.
     /// `None` for rows whose order is the tab list or recency. `Some("")` is
     /// the folder of hosts that have no folder of their own.
-    #[allow(clippy::too_many_arguments)]
     fn host_row(
         &self,
         ui_idx: usize,
         entry: &ServerEntrySummary,
-        subtitle: SharedString,
         status: HostStatus,
-        compact: bool,
-        show_close: bool,
         shortcut: Option<SharedString>,
         reorder_group: Option<&str>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        // While the shortcut hints show, the tab number takes the place of the
-        // subtitle and the row controls.
+        // While shortcut hints show, the tab number replaces the protocol mark.
         let hint = shortcut.filter(|_| hints::is_shown(cx));
         let theme = cx.theme();
-        let bg_element_hover = theme.list_hover;
         let bg_element_active = theme.list_active;
         let text = theme.foreground;
         let text_muted = theme.muted_foreground;
@@ -266,9 +266,11 @@ impl Sidebar {
         let team_name = entry.team_name.clone();
         let entry_id_str = entry_id.to_string();
         let is_active = self.active_server_id.as_deref() == Some(entry_id_str.as_str());
-        let group_id: SharedString = format!("{SIDEBAR_GROUP}-{ui_idx}").into();
-
-        let label_color = if compact { text_muted } else { text };
+        let label_color = if status == HostStatus::Offline {
+            text_muted
+        } else {
+            text
+        };
 
         let dot_color = match status {
             HostStatus::Connected => status_online,
@@ -280,7 +282,6 @@ impl Sidebar {
 
         let row = h_flex()
             .id(("sidebar-host", ui_idx))
-            .group(group_id.clone())
             .relative()
             .flex_none()
             .h(px(ROW_HEIGHT))
@@ -296,8 +297,7 @@ impl Sidebar {
             })
             .child(dot)
             // The name, and right after it the mark of a host shared with a
-            // team. The mark stays with the name: further right it would hang
-            // in the space the subtitle leaves empty while the row is hovered.
+            // team. Keep the mark with the name, not the protocol icon.
             // The row is too narrow for the team's name, so that is a tooltip.
             .child(
                 h_flex()
@@ -326,77 +326,16 @@ impl Sidebar {
                             .child(Icon::new(IconName::User).size(px(10.)))
                     })),
             )
-            // Trailing slot: the subtitle, unless a shortcut hint or the
-            // close button needs that space. The close button sits on top so
-            // the two never fight for width.
-            .child(
-                div()
-                    .flex_none()
-                    .when(show_close, |el| {
-                        el.group_hover(group_id.clone(), |s| s.invisible())
-                    })
-                    .when((show_close && is_active) || hint.is_some(), |el| {
-                        el.invisible()
-                    })
-                    .child(subtitle_badge(
-                        ("sidebar-host-kind", ui_idx),
-                        status,
-                        entry.kind,
-                        subtitle,
-                    )),
-            )
-            .when(hint.is_some() || show_close, |row| {
-                row.child(
-                    h_flex()
-                        .absolute()
-                        .right(px(4.))
-                        .flex_none()
-                        .gap(px(1.))
-                        .items_center()
-                        .when_some(hint.clone(), |row, keys| row.child(hints::badge(keys)))
-                        .when(show_close && hint.is_none(), |row| {
-                            row.child(
-                                div()
-                                    .id(("sidebar-host-close", ui_idx))
-                                    .size(px(16.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(3.))
-                                    .text_color(text_dim)
-                                    .invisible()
-                                    .when(is_active, |el| el.visible())
-                                    .group_hover(group_id.clone(), |s| s.visible())
-                                    .hover(|s| s.bg(bg_element_hover).text_color(text))
-                                    .active(|s| {
-                                        s.bg(bg_element_active).text_color(theme::red_error())
-                                    })
-                                    .tooltip(|window, cx| {
-                                        Tooltip::new("Close session").build(window, cx)
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |_, _: &MouseDownEvent, _, cx| {
-                                            cx.stop_propagation();
-                                            cx.emit(SidebarEvent::CloseServer(entry_id));
-                                        }),
-                                    )
-                                    .child(Icon::new(IconName::Close).size(px(10.))),
-                            )
-                        }),
-                )
+            .child(match hint {
+                Some(keys) => hints::badge(keys).into_any_element(),
+                None => crate::ui::hosts::icon::connection_mark(entry.kind, 13., text_dim),
             })
             .on_click(cx.listener(move |_, _, _, cx| {
                 cx.emit(SidebarEvent::OpenServer(entry_id));
             }))
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    this.group_menu = None;
-                    this.host_menu = Some((entry_id, event.position));
-                    cx.notify();
-                }),
+                cx.listener(Self::menu_listener(MenuTarget::Host(entry_id))),
             );
         let route = proxy_route(
             entry.proxy,
@@ -1123,40 +1062,6 @@ fn section_label(text: &'static str) -> AnyElement {
         .into_any_element()
 }
 
-/// What a sidebar row says after its name. A host that is not connected
-/// shows the mark of how it is reached, so the column reads as a set of
-/// icons; a live session keeps plain words, since "connecting…" has no icon.
-/// The mark has no tooltip of its own: the row's hover card already names the
-/// type, and two tooltips on one row would race.
-fn subtitle_badge(
-    id: (&'static str, usize),
-    status: HostStatus,
-    kind: ConnectionKind,
-    subtitle: SharedString,
-) -> AnyElement {
-    if status == HostStatus::Offline {
-        return div()
-            .id(id)
-            .flex_none()
-            .child(crate::ui::hosts::icon::connection_mark(
-                kind,
-                13.,
-                theme::text_dim(),
-            ))
-            .into_any_element();
-    }
-    div()
-        .flex_none()
-        .min_w_0()
-        .max_w(px(88.))
-        .truncate()
-        .whitespace_nowrap()
-        .text_size(px(11.5))
-        .text_color(theme::text_dim())
-        .child(subtitle)
-        .into_any_element()
-}
-
 impl Sidebar {
     /// The open session for this host, if it has one: its place in the tab
     /// order, and whether the connection is up.
@@ -1170,9 +1075,7 @@ impl Sidebar {
             })
     }
 
-    /// One host under its group. An open session keeps its status, its close
-    /// button, and its tab shortcut here, so opening it does not pull it out
-    /// of the group.
+    /// An open session keeps its status and tab shortcut in its group.
     fn folder_host(
         &self,
         ui_idx: usize,
@@ -1185,30 +1088,11 @@ impl Sidebar {
         let status = opened
             .map(|(_, status)| status)
             .unwrap_or(HostStatus::Offline);
-        // A live session says what it is doing; a closed one shows the mark
-        // of how it is reached, drawn from its type. A dropped connection
-        // says nothing: the dot is enough.
-        let sub: SharedString = match status {
-            HostStatus::Connecting => "connecting…".into(),
-            HostStatus::Disconnected => SharedString::default(),
-            HostStatus::Connected => SharedString::default(),
-            HostStatus::Offline => SharedString::default(),
-        };
         let shortcut = opened.and_then(|(index, _)| hints::tab_key(index));
         div()
             .flex_none()
             .pl(px(4. + (depth as f32 + 1.) * 14.))
-            .child(self.host_row(
-                ui_idx,
-                entry,
-                sub,
-                status,
-                opened.is_none(),
-                opened.is_some(),
-                shortcut,
-                Some(group_key),
-                cx,
-            ))
+            .child(self.host_row(ui_idx, entry, status, shortcut, Some(group_key), cx))
             .into_any_element()
     }
 
@@ -1289,6 +1173,10 @@ impl Sidebar {
                     .child(host_count.to_string()),
             )
             .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::ShowAllServers)))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(Self::menu_listener(MenuTarget::AllHosts)),
+            )
             .into_any_element()
     }
 
@@ -1326,6 +1214,10 @@ impl Sidebar {
             )
             .child(div().flex_1().child("Local"))
             .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::OpenLocal)))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(Self::menu_listener(MenuTarget::Local)),
+            )
             .into_any_element()
     }
 
@@ -1514,34 +1406,15 @@ impl Render for Sidebar {
             // Cmd+1 to Cmd+9 follow this order: it is the tab order.
             for (tab_index, (id, status)) in self.sessions.iter().enumerate() {
                 let Some(entry) = by_id.get(id) else { continue };
-                let sub: SharedString = match status {
-                    HostStatus::Connected => "",
-                    HostStatus::Connecting => "connecting…",
-                    HostStatus::Disconnected => "",
-                    HostStatus::Offline => "offline",
-                }
-                .into();
                 let shortcut = hints::tab_key(tab_index);
-                content.push(
-                    self.host_row(ui_idx, entry, sub, *status, false, true, shortcut, None, cx),
-                );
+                content.push(self.host_row(ui_idx, entry, *status, shortcut, None, cx));
                 ui_idx += 1;
             }
             if !recents.is_empty() {
                 content.push(section_label("Recent"));
             }
             for entry in &recents {
-                content.push(self.host_row(
-                    ui_idx,
-                    entry,
-                    SharedString::default(),
-                    HostStatus::Offline,
-                    true,
-                    false,
-                    None,
-                    None,
-                    cx,
-                ));
+                content.push(self.host_row(ui_idx, entry, HostStatus::Offline, None, None, cx));
                 ui_idx += 1;
             }
         }
@@ -1646,7 +1519,6 @@ impl Render for Sidebar {
                         cx,
                     )),
             )
-            .children(self.render_host_menu(cx))
             .children(self.render_group_menu(cx))
     }
 }
@@ -1679,13 +1551,92 @@ impl Sidebar {
         move_target_in_sidebar_order(&flattened_host_order(&entries), id, down)
     }
 
-    fn render_host_menu(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let (entry_id, position) = self.host_menu?;
+    fn menu_listener(
+        target: MenuTarget,
+    ) -> impl Fn(&mut Self, &MouseDownEvent, &mut Window, &mut Context<Self>) {
+        move |this, event, _, cx| {
+            cx.stop_propagation();
+            this.show_menu(target, event.position, cx);
+        }
+    }
+
+    fn show_menu(&mut self, target: MenuTarget, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.group_menu = None;
+        self.host_menu = Some((target, position));
+        cx.notify();
+    }
+
+    pub(crate) fn show_host_menu(
+        &mut self,
+        id: Uuid,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_menu(MenuTarget::Host(id), position, cx);
+    }
+
+    /// Rendered by the app so the full host list gets the same actions even
+    /// when the sidebar is hidden.
+    pub(crate) fn render_host_menu(
+        &self,
+        has_sessions: bool,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let (target, position) = self.host_menu?;
+        let mut items = match target {
+            MenuTarget::Host(id) => self.host_menu_items(id, cx),
+            MenuTarget::Local => vec![ContextMenuItem::new(
+                "host-menu-local",
+                "Open local terminal",
+                cx.listener(|this, _, _, cx| {
+                    this.host_menu = None;
+                    cx.emit(SidebarEvent::OpenLocal);
+                    cx.notify();
+                }),
+            )
+            .icon("icons/laptop.svg")],
+            MenuTarget::AllHosts => vec![ContextMenuItem::new(
+                "host-menu-all-hosts",
+                "Show all hosts",
+                cx.listener(|this, _, _, cx| {
+                    this.host_menu = None;
+                    cx.emit(SidebarEvent::ShowAllServers);
+                    cx.notify();
+                }),
+            )
+            .icon("icons/servers.svg")],
+        };
+        items.push(
+            ContextMenuItem::new(
+                "host-menu-close-all",
+                "Close all session",
+                cx.listener(|this, _, _, cx| {
+                    this.host_menu = None;
+                    cx.emit(SidebarEvent::CloseAllSessionsRequested);
+                    cx.notify();
+                }),
+            )
+            .separator_before()
+            .danger()
+            .disabled(!has_sessions),
+        );
+        Some(
+            ContextMenu::new(
+                "sidebar-host-menu",
+                position,
+                Anchor::TopLeft,
+                cx.listener(|this, _, _, cx| {
+                    this.host_menu = None;
+                    cx.notify();
+                }),
+                items,
+            )
+            .into_any_element(),
+        )
+    }
+
+    fn host_menu_items(&self, entry_id: Uuid, cx: &Context<Self>) -> Vec<ContextMenuItem> {
         let kind = self.kind_of(entry_id, cx);
-        let has_session = self
-            .sessions
-            .iter()
-            .any(|(id, _)| id == &entry_id.to_string());
         let mut items = Vec::new();
         if kind.is_remote_desktop() {
             items.push(
@@ -1821,20 +1772,6 @@ impl Sidebar {
             )
             .icon("icons/clipboard-copy.svg"),
         );
-        if has_session {
-            items.push(
-                ContextMenuItem::new(
-                    "host-menu-close",
-                    "Close session",
-                    cx.listener(move |this, _, _, cx| {
-                        this.host_menu = None;
-                        cx.emit(SidebarEvent::CloseServer(entry_id));
-                        cx.notify();
-                    }),
-                )
-                .icon("icons/x.svg"),
-            );
-        }
         items.extend(
             sharing::menu_choices(&self.vault_state, entry_id, cx)
                 .into_iter()
@@ -1864,19 +1801,21 @@ impl Sidebar {
             .icon("icons/trash.svg")
             .danger(),
         );
-        Some(
-            ContextMenu::new(
-                "sidebar-host-menu",
-                position,
-                Anchor::TopLeft,
-                cx.listener(|this, _, _, cx| {
-                    this.host_menu = None;
-                    cx.notify();
-                }),
-                items,
-            )
-            .into_any_element(),
-        )
+        if self.open_session(&entry_id).is_some() {
+            items.push(
+                ContextMenuItem::new(
+                    "host-menu-close",
+                    "Close session",
+                    cx.listener(move |this, _, _, cx| {
+                        this.host_menu = None;
+                        cx.emit(SidebarEvent::CloseSessionRequested(entry_id));
+                        cx.notify();
+                    }),
+                )
+                .icon("icons/x.svg"),
+            );
+        }
+        items
     }
 
     fn group_id(&self, path: &str, cx: &App) -> Option<Uuid> {

@@ -181,6 +181,13 @@ impl ShellHandle {
         self.event_rx.clone()
     }
 
+    /// End the driver even if a background command still holds a handle.
+    /// Closing the event side also releases a driver waiting on a full queue.
+    pub fn close(&self) {
+        self.cmd_tx.close();
+        self.event_rx.close();
+    }
+
     pub async fn set_selection(
         &self,
         ty: SelectionType,
@@ -750,6 +757,20 @@ pub fn editor_name(command: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_a_shell_releases_the_driver_despite_a_background_handle() {
+        let (cmd_tx, commands) = async_channel::bounded(1);
+        let (events, event_rx) = async_channel::bounded(1);
+        let shell = ShellHandle::new(cmd_tx, event_rx);
+        let background = shell.clone();
+
+        shell.close();
+
+        assert!(commands.is_closed());
+        assert!(events.is_closed());
+        assert!(background.cmd_tx.is_closed());
+    }
 
     fn editor_line(command: &str, path: &str) -> String {
         String::from_utf8(editor_input(command, path).unwrap()).unwrap()

@@ -137,8 +137,8 @@ pub(crate) struct Workspace {
 
 impl EventEmitter<WorkspaceEvent> for Workspace {}
 
-impl Workspace {
-    pub(crate) fn new(_cx: &mut Context<Self>) -> Self {
+impl Default for Workspace {
+    fn default() -> Self {
         Self {
             docs: Vec::new(),
             panes: vec![TermPane {
@@ -155,7 +155,9 @@ impl Workspace {
             show_hosts: true,
         }
     }
+}
 
+impl Workspace {
     pub(crate) fn is_showing_hosts(&self) -> bool {
         self.show_hosts || self.docs.is_empty()
     }
@@ -256,12 +258,10 @@ impl Workspace {
         }
     }
 
-    /// Take the local tab out without telling the app. Used when the view is
-    /// being cleared.
-    pub(crate) fn dismiss_local(&mut self, cx: &mut Context<Self>) {
-        if let Some(ix) = self.docs.iter().position(|doc| doc.is_local()) {
-            self.close_doc(ix, false, cx);
-        }
+    /// Drop every surface and split at once. The app owns the connections;
+    /// don't activate intervening tabs or emit SessionUnused for each face.
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
     }
 
     /// Bring a connection's tab forward. The file browser stays in front when
@@ -461,6 +461,11 @@ impl Workspace {
                     }
                 })
                 .collect();
+            // A background host can have a document before the active one
+            // in any pane. Shift the selection along with its document.
+            if pane.active > closed {
+                pane.active -= 1;
+            }
             if !pane.tabs.contains(&pane.active) {
                 pane.active = pane.tabs.first().copied().unwrap_or(0);
             }
@@ -1562,6 +1567,78 @@ mod tests {
         let stored = [tab(1, 1), tab(0, 0), tab(1, 0)];
         let next = forget_strip_shell(&stored, 1, 1);
         assert_eq!(next, vec![tab(0, 0), tab(1, 0)]);
+    }
+
+    #[test]
+    fn individual_close_keeps_sibling_tabs_but_close_all_resets_every_strip() {
+        // Two shells and a separate SFTP face on the same connection, with
+        // another connection and the local shell in a second pane.
+        let sftp = StripTab {
+            sftp: true,
+            ..tab(1, 0)
+        };
+        let mut workspace = Workspace {
+            show_hosts: false,
+            focused_pane: 1,
+            strips: vec![vec![tab(0, 0), sftp, tab(0, 1)], vec![tab(2, 0), tab(3, 0)]],
+            ..Workspace::default()
+        };
+        workspace.panes[0].tabs = vec![0, 1];
+        workspace.panes.push(TermPane {
+            tabs: vec![2, 3],
+            active: 2,
+        });
+
+        assert!(!close_last_shell_closes_connection(2));
+        workspace.forget_closed_shell(0, 0);
+        assert_eq!(workspace.strips[0], [sftp, tab(0, 0)]);
+        assert_eq!(workspace.strips[1], [tab(2, 0), tab(3, 0)]);
+        assert!(close_last_shell_closes_connection(1));
+
+        workspace.clear();
+        assert!(workspace.show_hosts);
+        assert_eq!(workspace.focused_pane, 0);
+        assert_eq!(workspace.panes.len(), 1);
+        assert!(workspace.panes[0].tabs.is_empty());
+        assert_eq!(workspace.strips, [Vec::<StripTab>::new()]);
+    }
+
+    #[test]
+    fn closing_a_background_host_keeps_other_panes_and_selections() {
+        // The target's two shells (doc 0) and SFTP (doc 2) are in different
+        // panes. Keep the other hosts and Local (doc 4) where they were.
+        let sftp = StripTab {
+            sftp: true,
+            ..tab(2, 0)
+        };
+        let mut workspace = Workspace {
+            panes: vec![
+                TermPane {
+                    tabs: vec![0, 1, 3],
+                    active: 1,
+                },
+                TermPane {
+                    tabs: vec![2, 4, 5],
+                    active: 4,
+                },
+            ],
+            strips: vec![
+                vec![tab(0, 0), tab(1, 0), tab(0, 1), tab(3, 0)],
+                vec![sftp, tab(4, 0), tab(5, 0)],
+            ],
+            ..Workspace::default()
+        };
+
+        // remove_session removes the matching documents in reverse order.
+        workspace.forget_doc_index(2);
+        workspace.forget_doc_index(0);
+
+        assert_eq!(workspace.panes[0].tabs, [0, 1]);
+        assert_eq!(workspace.panes[1].tabs, [2, 3]);
+        assert_eq!(workspace.shown(0), Some(0));
+        assert_eq!(workspace.shown(1), Some(2));
+        assert_eq!(workspace.strips[0], [tab(0, 0), tab(1, 0)]);
+        assert_eq!(workspace.strips[1], [tab(2, 0), tab(3, 0)]);
     }
 
     #[test]
